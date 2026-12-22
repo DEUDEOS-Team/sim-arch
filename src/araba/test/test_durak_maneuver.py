@@ -9,7 +9,6 @@ Burada iki parça test edilir:
 """
 import sys
 import time
-
 import _paths  # noqa: E402,F401
 
 from mission_planning_node import (  # noqa: E402
@@ -112,6 +111,61 @@ mgr.notify_durak_completed()
 state, dec = mgr.update(pos, now_s=2.0)
 check("tamamlanınca durak_active temizlendi", dec.durak_active is False)
 check("waypoint ilerledi (checkpoint)", state.current_task == TaskType.CHECKPOINT)
+
+# ── 4) Durak çıkışı: geride kalmış (>6m, arkada) ara waypoint'leri atlama ──
+print("\n── 4) durak çıkışı sonrası geride kalan ara wp atlama ──")
+# durak_2 (y=+12.5) -> mid (y=+7.0) -> junc (y=+3.6) -> ahead (y=-16.6)
+# Araç güneye (180°) gidiyor ve manevra bitiminde y=+0.4 konumunda:
+# mid (d=6.6m, arkada) ve junc (d=3.2m, arkada) atlanmalı; ahead (d=17m, önde) hedef olmalı.
+LAT0, LON0 = 40.7899, 29.5089
+M_PER_DEG_LAT = 111048.5
+
+
+def mp(idx, y_m, task, name):
+    return MissionPoint(
+        index=idx, point_id=idx, name=name,
+        lat=LAT0 + y_m / M_PER_DEG_LAT, lon=LON0,
+        task=task, heading_deg=None, speed_limit_ratio=1.0, arrival_radius_m=3.0,
+    )
+
+
+plan_d2 = MissionPlan(points=[
+    mp(0, 12.5, TaskType.STOP, "durak_2"),
+    mp(1, 7.0, TaskType.CHECKPOINT, "route_mid"),
+    mp(2, 3.6, TaskType.CHECKPOINT, "route_junc47"),
+    mp(3, -16.6, TaskType.CHECKPOINT, "route_ahead48"),
+])
+mgr2 = MissionManager(plan_d2)
+# Önce durak_2'ye var, sonra manevra bitip y=+0.4'te güneye (180°) bakarken tamamla
+mgr2.update(GpsPosition(lat=LAT0 + 12.5 / M_PER_DEG_LAT, lon=LON0, heading_deg=180.0), now_s=0.0)
+mgr2.notify_durak_completed()
+
+n_skip = object.__new__(MissionPlanningNode)
+n_skip._manager = mgr2
+n_skip._min_dist_wp_idx = 0
+n_skip._min_dist_to_wp = 0.5
+n_skip.get_logger = lambda: _Log()
+
+pos_exit = GpsPosition(lat=LAT0 + 0.4 / M_PER_DEG_LAT, lon=LON0, heading_deg=180.0)
+ws_after, _ = n_skip._skip_passed_waypoints_after_durak(pos_exit)
+check("geride kalan route_mid ve route_junc47 atlandı -> hedef route_ahead48",
+      ws_after.current_wp is not None and ws_after.current_wp.name == "route_ahead48")
+check("yeni hedefin bearing hatası önde (|b_err| < 20°)", abs(ws_after.bearing_error_deg) < 20.0)
+check("offroute min_dist sıfırlandı", n_skip._min_dist_wp_idx == -1)
+
+# Görev noktası (PARK_ENTRY) geride bile kalsa ASLA atlanmamalı
+plan_prot = MissionPlan(points=[
+    mp(0, 12.5, TaskType.STOP, "durak_x"),
+    mp(1, 5.0, TaskType.PARK_ENTRY, "park_giris"),
+    mp(2, -10.0, TaskType.PARK, "park"),
+])
+mgr3 = MissionManager(plan_prot)
+mgr3.update(GpsPosition(lat=LAT0 + 12.5 / M_PER_DEG_LAT, lon=LON0, heading_deg=180.0), now_s=0.0)
+mgr3.notify_durak_completed()
+n_skip._manager = mgr3
+ws_prot, _ = n_skip._skip_passed_waypoints_after_durak(pos_exit)
+check("korunan görev noktası (park_giris) atlanmadı",
+      ws_prot.current_wp is not None and ws_prot.current_wp.name == "park_giris")
 
 print(f"\n{'='*40}\nSONUÇ: {ok} PASS, {fail} FAIL\n{'='*40}")
 sys.exit(1 if fail else 0)

@@ -7,7 +7,6 @@
 import sys
 import time
 import types
-
 import _paths  # noqa: E402,F401
 
 ok = 0
@@ -119,6 +118,86 @@ allow = String()
 allow.data = '{"left": true, "straight": true, "right": true, "forced_direction": null}'
 n._turn_perm_cb(allow)
 check("grace içinde izin verici mesaj kabul", n._turn_perm is not None and n._turn_perm["left"] is True)
+
+# ── 4) Durak (STOP, kavşak değil) üzerindeyken yakındaki kavşağa bağlanma ──
+from mission_planning_node import TURN_PERM_MAX_TRAVEL_M
+
+n2 = object.__new__(MissionPlanningNode)
+n2._turn_perm = {"left": False, "straight": True, "right": True, "forced_direction": None}
+n2._restr_junction = None
+n2._restr_junction_min_d = float("inf")
+n2._turn_perm_ignore_until = 0.0
+n2._turn_perm_origin = None
+n2._turn_perm_origin_sig = None
+n2._replanned_restr_sig = None
+n2._replanned_restr_node = None
+n2._route_graph = None
+n2._pub_intersection_passed = PubStub()
+n2.get_logger = lambda: LogStub()
+
+STOP_PT = types.SimpleNamespace(lat=J_LAT + 9.0 / 111320.0, lon=J_LON, task="stop", name="durak_2")
+MID_PT = types.SimpleNamespace(lat=J_LAT + 3.5 / 111320.0, lon=J_LON, task="checkpoint", name="mid")
+JUNC_PT = types.SimpleNamespace(lat=J_LAT, lon=J_LON, task="checkpoint", name="junc_47")
+n2._plan_points = [STOP_PT, MID_PT, JUNC_PT]
+n2._is_junction = lambda wp: wp.name == "junc_47"
+
+# Araç durak_2'de (y=+7m), current_wp hâlâ STOP (kavşak değil), ama junc_47 7m mesafede!
+ws_durak = types.SimpleNamespace(current_wp=STOP_PT, distance_to_wp_m=2.0, wp_index=0)
+n2._track_restriction_junction(pos_at(7.0), ws_durak)
+check("durak_2 üzerindeyken yakındaki junc_47 kavşağına bağlandı",
+      n2._restr_junction is not None and abs(n2._restr_junction[0] - J_LAT) < 1e-9)
+
+# Araç junc_47'yi geçip y=-4.5m'ye indi (min_d=0 + 4m) -> kısıt temizlenmeli
+n2._track_restriction_junction(pos_at(0.0), ws_durak)
+n2._track_restriction_junction(pos_at(-4.5), ws_durak)
+check("durak sonrası junc_47 geçilince kısıt temizlendi",
+      n2._turn_perm is None and len(n2._pub_intersection_passed.msgs) == 1)
+
+# ── 5) Mesafe aşımı koruması (kavşağa bağlanamayan bayat kısıt) ──
+n3 = object.__new__(MissionPlanningNode)
+n3._turn_perm = {"left": False, "straight": True, "right": True, "forced_direction": None}
+n3._restr_junction = None
+n3._restr_junction_min_d = float("inf")
+n3._turn_perm_ignore_until = 0.0
+n3._turn_perm_origin = None
+n3._turn_perm_origin_sig = None
+n3._replanned_restr_sig = None
+n3._replanned_restr_node = None
+n3._plan_points = []
+n3._route_graph = None
+n3._is_junction = lambda wp: False
+n3._pub_intersection_passed = PubStub()
+n3.get_logger = lambda: LogStub()
+
+ws_far = types.SimpleNamespace(current_wp=STOP_PT, distance_to_wp_m=15.0, wp_index=0)
+n3._track_restriction_junction(pos_at(0.0), ws_far)
+check("mesafe aşımı öncesi kısıt aktif", n3._turn_perm is not None)
+n3._track_restriction_junction(pos_at(TURN_PERM_MAX_TRAVEL_M + 1.0), ws_far)
+check("TURN_PERM_MAX_TRAVEL_M aşılınca bayat kısıt temizlendi",
+      n3._turn_perm is None and len(n3._pub_intersection_passed.msgs) == 1)
+
+# ── 6) _apply_turn_permissions: başka kavşağı ve replan edilmiş TURN yayını ezmez ──
+n4 = object.__new__(MissionPlanningNode)
+n4._turn_perm = {"left": False, "straight": True, "right": True, "forced_direction": None}
+n4._restr_junction = (J_LAT, J_LON)
+n4._turn_active = True
+n4._turn_is_roundabout = False
+n4._replanned_restr_sig = (("left",), None)
+OTHER_JUNC = types.SimpleNamespace(lat=J_LAT - 23.6 / 111320.0, lon=J_LON)
+
+st_other, mul_other = n4._apply_turn_permissions(-0.89, 5.0, current_wp=OTHER_JUNC)
+check("başka kavşakta (23.6m uzakta) eski kısıt sola dönüşü sıfırlamıyor",
+      abs(st_other - (-0.89)) < 1e-6 and mul_other == 1.0)
+
+st_replan, mul_replan = n4._apply_turn_permissions(-0.89, 5.0, current_wp=JUNC_PT)
+check("replan edilmiş aktif TURN yayında kısıt direksiyonu sıfırlamıyor",
+      abs(st_replan - (-0.89)) < 1e-6 and mul_replan == 1.0)
+
+n4._replanned_restr_sig = None
+n4._turn_active = False
+st_block, mul_block = n4._apply_turn_permissions(-0.89, 5.0, current_wp=JUNC_PT)
+check("aynı kavşakta replan yoksa kısıt sola dönüşü hâlâ engelliyor",
+      st_block == 0.0 and mul_block == 0.6)
 
 print(f"\n{ok} PASS / {fail} FAIL")
 sys.exit(1 if fail else 0)
