@@ -42,16 +42,29 @@ engel mantığına besler; speed_controller acil freni zaten dinliyor.
 
 import json
 import math
+import os
+import sys
 import time
+
+_DIR = os.path.dirname(os.path.abspath(__file__))
+# Kurulumda modüller node ile aynı dizinde (lib/araba); kaynaktan çalışırken algorithms/ altında.
+_ALGORITHMS_DIR = os.path.normpath(os.path.join(_DIR, '..', '..', 'algorithms'))
+for _path in (_ALGORITHMS_DIR, _DIR):
+    if os.path.isdir(_path) and _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import numpy as np
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import CameraInfo, Image, NavSatFix, PointCloud2
-from std_msgs.msg import String
+from std_msgs.msg import Float32MultiArray, String
+
+from side_clearance import SideClearanceFilter, side_clearance
 
 EARTH_R_M = 6371000.0
+# side_clearance yayınında "bu yanda yapı yok" (inf) yerine giden değer (JSON/CSV dostu)
+SIDE_CLEAR_NONE_M = 99.0
 
 
 class LidarObstacleNode(Node):
@@ -96,7 +109,7 @@ class LidarObstacleNode(Node):
         # kapılardan önce yüksek noktalardan çıkarılan ham aday listesi ayrı
         # topic'te yayınlanır, perception_pipeline kamera bbox'ıyla eşleştirir.
         self.declare_parameter("pole_candidates_topic", "/perception/pole_candidates")
-        self.declare_parameter("pole_min_z_m", 1.2)        # lidar'a göre; ~1.75 m yer üstü (araç/yaya çatısı üstü)
+        self.declare_parameter("pole_min_z_m", 0.35)       # lidar (~1.54m yer üstü) + 0.35 ≈ 1.89m: park/levha (1.8-2.6m) + ışık direği, araç/koni üstü
         self.declare_parameter("pole_max_lateral_m", 8.0)  # aday arama bandı (koridordan geniş)
         self.declare_parameter("pole_min_points", 3)       # direk ince: az nokta yeter
         self.declare_parameter("pole_max_diameter_m", 1.0) # direk+lamba gövdesi ince kalmalı
@@ -162,6 +175,7 @@ class LidarObstacleNode(Node):
         self._seg_a: np.ndarray | None = None
         self._seg_ab: np.ndarray | None = None
         self._seg_len2: np.ndarray | None = None
+        self._seg_tunnel: np.ndarray | None = None
         cl_file = str(self.get_parameter("centerlines_file").value)
         if cl_file:
             try:
@@ -186,6 +200,15 @@ class LidarObstacleNode(Node):
         self._pub_poles = self.create_publisher(
             String, str(self.get_parameter("pole_candidates_topic").value), 10
         )
+        # Yan boşluk (side_clearance.py): gövdenin sol/sağ yanından en yakın yapıya
+        # mesafe [sol_m, sağ_m]. Kapılardan (yol/kamera/tünel) ÖNCE ham buluttan
+        # hesaplanır: tünel duvarı engel olarak elenir ama gövdeye değebilir.
+        # vehicle_controller bunu o yöne direksiyonu kısmak için kullanır.
+        self.declare_parameter("side_clearance_topic", "/perception/side_clearance")
+        self._pub_side = self.create_publisher(
+            Float32MultiArray, str(self.get_parameter("side_clearance_topic").value), 10
+        )
+        self._side_filter = SideClearanceFilter(window=3)
         self.get_logger().info(
             "lidar_obstacle_node ready"
             + (f" — yol maskesi aktif ({len(self._seg_a)} segment, ±{self._road_hw}m)"
@@ -207,22 +230,25 @@ class LidarObstacleNode(Node):
 
         with open(path) as f:
             gj = json.load(f)
-        a_list, b_list = [], []
+        a_list, b_list, tun_list = [], [], []
         for feat in gj.get("features", []):
             geom = feat.get("geometry") or {}
             if geom.get("type") != "LineString":
                 continue
+            is_tun = bool((feat.get("properties") or {}).get("tunnel", False))
             coords = geom.get("coordinates") or []
             pts = [enu(float(c[0]), float(c[1])) for c in coords]
             for p, q in zip(pts, pts[1:]):
                 a_list.append(p)
                 b_list.append(q)
+                tun_list.append(is_tun)
         if not a_list:
             raise ValueError("LineString segmenti bulunamadı")
         self._seg_a = np.array(a_list)
         ab = np.array(b_list) - self._seg_a
         self._seg_ab = ab
         self._seg_len2 = np.maximum((ab * ab).sum(axis=1), 1e-9)
+        self._seg_tunnel = np.array(tun_list, dtype=bool)
 
     def _odom_cb(self, msg: Odometry) -> None:
         """KONUM + YÖNELİM buradan (/localization/odom/final).
@@ -286,6 +312,38 @@ class LidarObstacleNode(Node):
         proj = self._seg_a + t[:, None] * self._seg_ab
         return float(np.linalg.norm(p_world - proj, axis=1).min())
 
+    def _in_tunnel(self) -> bool:
+        """Araç şu an centerlines'ta `tunnel: true` işaretli bir segmentin içinde mi?"""
+        seg_tun = getattr(self, "_seg_tunnel", None)
+        if seg_tun is None or not bool(seg_tun.any()):
+            return False
+        if self._seg_a is None or self._pose_xy is None:
+            return False
+        if (self._now() - self._pose_stamp) > 3.0:
+            return False
+        ap = self._pose_xy - self._seg_a
+        t = np.clip((ap * self._seg_ab).sum(axis=1) / self._seg_len2, 0.0, 1.0)
+        proj = self._seg_a + t[:, None] * self._seg_ab
+        dists = np.linalg.norm(self._pose_xy - proj, axis=1)
+        idx = int(np.argmin(dists))
+        return bool(dists[idx] <= 4.0 and seg_tun[idx])
+
+    def _is_tunnel_structure(self, cl_xy: np.ndarray) -> bool:
+        """Tünel içi duvar/kemer kümesi: geniş (>=2.5 m) ve üstünde yüksek nokta varsa yapı."""
+        span_x = float(np.max(cl_xy[:, 0]) - np.min(cl_xy[:, 0]))
+        span_y = float(np.max(cl_xy[:, 1]) - np.min(cl_xy[:, 1]))
+        if max(span_x, span_y) < 2.5:
+            return False
+        if self._tall_xy is None or len(self._tall_xy) == 0:
+            return False
+        x0, x1 = float(np.min(cl_xy[:, 0])) - 0.4, float(np.max(cl_xy[:, 0])) + 0.4
+        y0, y1 = float(np.min(cl_xy[:, 1])) - 0.4, float(np.max(cl_xy[:, 1])) + 0.4
+        in_box = (
+            (self._tall_xy[:, 0] >= x0) & (self._tall_xy[:, 0] <= x1)
+            & (self._tall_xy[:, 1] >= y0) & (self._tall_xy[:, 1] <= y1)
+        )
+        return bool(int(in_box.sum()) >= self._column_min_pts)
+
     def _now(self) -> float:
         """SİM saati (s). Tazelik eşikleri sensörlerin SİM hızıyla aynı
         birimde olmalı — duvar saatinde RTF düşünce her şey bayat görünür."""
@@ -309,8 +367,11 @@ class LidarObstacleNode(Node):
             cen = cl[:, :2].mean(axis=0)
             w = self._pose_xy + np.array([c * cen[0] - s * cen[1],
                                           s * cen[0] + c * cen[1]])
-            wtxt = (f"dunya=({w[0]:.1f},{w[1]:.1f}) yol_mesafe="
-                    f"{self._dist_to_road_m(w):.2f}")
+            if self._seg_a is not None:
+                wtxt = (f"dunya=({w[0]:.1f},{w[1]:.1f}) yol_mesafe="
+                        f"{self._dist_to_road_m(w):.2f}")
+            else:
+                wtxt = f"dunya=({w[0]:.1f},{w[1]:.1f})"
         self.get_logger().info(
             f"KUME d={d:.1f} lat={lat:+.2f} [{lo:+.2f}..{hi:+.2f}] {wtxt} "
             f"yol_oy={rv} kam_oy={cv} {'ELENDI' if dropped else 'tutuldu'}")
@@ -407,8 +468,17 @@ class LidarObstacleNode(Node):
                               max(0, ui - du): min(mw, ui + du + 1)]
         return bool((win > 0).any())
 
+    def _publish_side_clearance(self, pts) -> None:
+        raw_left, raw_right = side_clearance(pts, z_min=self._min_z)
+        left, right = self._side_filter.update(raw_left, raw_right)
+        self._pub_side.publish(Float32MultiArray(data=[
+            float(left) if math.isfinite(left) else SIDE_CLEAR_NONE_M,
+            float(right) if math.isfinite(right) else SIDE_CLEAR_NONE_M,
+        ]))
+
     def _cloud_cb(self, msg: PointCloud2) -> None:
         pts = self._unpack_xyz(msg)
+        self._publish_side_clearance(pts)
         if pts is None or len(pts) == 0:
             self._pub.publish(String(data="[]"))
             self._pub_poles.publish(String(data="[]"))
@@ -450,6 +520,7 @@ class LidarObstacleNode(Node):
             return
 
         clusters = self._euclidean_cluster(pts[:, : 2])
+        in_tunnel = self._in_tunnel()
         obstacles = []
         for cl in clusters:
             # Yol-içi kapıları (docstring 5-6): oy veren kapılardan hiçbiri
@@ -457,13 +528,18 @@ class LidarObstacleNode(Node):
             # (En az bir True -> tut; hepsi çekimser -> tut; aksi hâlde ele.)
             # KOLON VETOSU (kapılardan önce): dikey yapı (tabela/direk) mı? İki koruma
             # koninin elenmesini önler (bkz. __init__).
-            if self._column_vote(cl):
+            if self._column_vote(cl) or (in_tunnel and self._is_tunnel_structure(cl)):
                 self._log_cluster(cl, None, None, True)
                 continue
             rv = self._road_vote(cl)
             cv = self._camera_vote(cl)
-            votes = [v for v in (rv, cv) if v is not None]
-            dropped = bool(votes) and not any(votes)
+            # Karanlık tünelde kamera şerit maskesi duvar dibine taşabildiği için
+            # harita kapısı "yol dışı" (rv is False) diyorsa duvarı engel sayma.
+            if in_tunnel and rv is False:
+                dropped = True
+            else:
+                votes = [v for v in (rv, cv) if v is not None]
+                dropped = bool(votes) and not any(votes)
             # Teşhis logu: kümenin araç-göreli konumu + hangi kapının elediği.
             self._log_cluster(cl, rv, cv, dropped)
             if dropped:

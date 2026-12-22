@@ -85,25 +85,25 @@ d_pole = poles[0]["distance_m"]
 u_light = POLE_CAM_CX_PX - POLE_CAM_FX_PX * (-2.5) / (d_pole + POLE_CAM_X_OFF_M)
 det = types.SimpleNamespace(estimated_distance_m=None,
                             bbox_px=(u_light - 15, 200, u_light + 15, 260))
-pp._assign_light_distances_from_poles([det])
+pp._assign_distances_from_poles([det])
 check("ışık bbox'ına direk mesafesi atandı", det.estimated_distance_m is not None
       and abs(det.estimated_distance_m - d_pole) < 0.01)
 
 # Stereo mesafesi olan tespit ellenmnez
 det2 = types.SimpleNamespace(estimated_distance_m=4.2, bbox_px=(600, 200, 680, 260))
-pp._assign_light_distances_from_poles([det2])
+pp._assign_distances_from_poles([det2])
 check("stereo mesafeli tespit korunur", det2.estimated_distance_m == 4.2)
 
 # Bakış yönü uyuşmayan bbox eşleşmez (bbox solda, direk sağda)
 det3 = types.SimpleNamespace(estimated_distance_m=None, bbox_px=(100, 200, 160, 260))
-pp._assign_light_distances_from_poles([det3])
+pp._assign_distances_from_poles([det3])
 check("yön uyuşmazsa eşleşme yok (bbox yedeğine kalır)", det3.estimated_distance_m is None)
 
 # Bayat direk verisi kullanılmaz
 pp._poles_stamp = time.monotonic() - 5.0
 det4 = types.SimpleNamespace(estimated_distance_m=None,
                              bbox_px=(u_light - 15, 200, u_light + 15, 260))
-pp._assign_light_distances_from_poles([det4])
+pp._assign_distances_from_poles([det4])
 check("bayat (5 s) direk verisi yok sayılır", det4.estimated_distance_m is None)
 
 print(f"\n{ok} PASS / {fail} FAIL")

@@ -96,6 +96,7 @@ install(PROGRAMS
   algorithms/route_planner.py
   algorithms/waypoint_manager.py
   algorithms/mission_manager.py
+  algorithms/side_clearance.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

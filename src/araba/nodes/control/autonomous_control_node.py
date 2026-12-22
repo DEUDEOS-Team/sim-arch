@@ -53,7 +53,13 @@ class AutonomousControlNode(Node):
         self.last_valid_steer = 0.0
         self.last_valid_throttle = 0.0
         self.last_lane_time = time.perf_counter()
-        self.LANE_LOST_PATIENCE = 1.0
+        # Şerit kaybında son direksiyonu bu kadar tut, sonra SIFIR Twist yayınla.
+        # vehicle_controller_node'un lane_lost_patience_s'inden (1.2 s) UZUN olmalı:
+        # eskiden 1.0 s idi, hakem 1.0–1.2 s arasında hâlâ LANE modunda kalıp bu sıfır
+        # komutu araca iletiyordu ve araç tünelin ortasında bir an 0 m/s'ye düşüyordu
+        # (tam_tur_4, t=129.4/221.0/223.0). Böylece hakem önce PLAN'a geçer, sıfır
+        # komut hiç kullanılmaz.
+        self.LANE_LOST_PATIENCE = float(self.declare_parameter('lane_lost_patience_s', 1.5).value)
 
         # steer_alpha: büyük = daha çevik/hızlı direksiyon tepkisi (az gecikme).
         self.steer_alpha = float(self.declare_parameter('steer_alpha', 0.3).value)
@@ -177,7 +183,7 @@ class AutonomousControlNode(Node):
         else:
             if (now - self.last_lane_time) < self.LANE_LOST_PATIENCE:
                 msg_throttle.data = float(self.last_valid_throttle * 0.8)
-                msg_angle.data = float(-self.last_valid_steer)
+                msg_angle.data = float(-self.last_valid_steer * self.max_angle)
             else:
                 msg_throttle.data = 0.0
                 msg_angle.data = 0.0
