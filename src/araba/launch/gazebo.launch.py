@@ -99,6 +99,7 @@ def generate_launch_description():
     headless = LaunchConfiguration('headless')
     manuel = LaunchConfiguration('manuel')
     show_window = LaunchConfiguration('show_window')
+    rviz = LaunchConfiguration('rviz')
     localization = LaunchConfiguration('localization')
     # ekf: robot_localization (navsat+EKF) + KISS-ICP zinciri (arda'nın hattı)
     # final_odom: bizim GPS+IMU+odom füzyon node'umuz (7 turda kanıtlanmış yedek)
@@ -134,6 +135,8 @@ def generate_launch_description():
                               description='true ise otonom kontrol yerine WASD klavye kontrolü'),
         DeclareLaunchArgument('show_window', default_value='true',
                               description='true ise şerit OpenCV penceresi açılır'),
+        DeclareLaunchArgument('rviz', default_value='true',
+                              description='false ise RViz2 başlatılmaz (GPU/FPS rahatlatır)'),
         # Görev/harita dosyaları değiştirilebilir; ör. gerçek saha verisiyle plan testi:
         #   mission_file:=.../missions/saha_deneme_gorev.geojson
         #   centerlines_file:=.../missions/map_islenmis.geojson
@@ -192,8 +195,12 @@ def generate_launch_description():
                         '-x', spawn_x, '-y', spawn_y,
                         '-z', spawn_z, '-Y', spawn_yaw]),
 
-        Node(package='rviz2', executable='rviz2', output='screen',
-             arguments=['-d', rviz_config], parameters=[{'use_sim_time': True}]),
+        # WSLg D3D12'de Gazebo GUI ile aynı anda OpenGL bağlamı açılmasını önlemek için gecikmeli başlat
+        TimerAction(period=4.5, actions=[
+            Node(package='rviz2', executable='rviz2', output='screen',
+                 condition=IfCondition(rviz),
+                 arguments=['-d', rviz_config], parameters=[{'use_sim_time': True}]),
+        ]),
 
         TimerAction(period=5.0, actions=[
             Node(package='ros_gz_bridge', executable='parameter_bridge', output='screen',
