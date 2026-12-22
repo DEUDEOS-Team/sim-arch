@@ -66,6 +66,7 @@ class WaypointManager:
         if self._wp_idx >= len(self._plan.points):
             return WaypointState(
                 reason="tüm waypoint'ler tamamlandı",
+                speed_limit_ratio=0.0,
                 mission_complete=True,
                 wp_index=self._wp_idx,
             )

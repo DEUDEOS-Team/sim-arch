@@ -26,7 +26,7 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Bool, Float32, String
+from std_msgs.msg import Bool, Float32, Float32MultiArray, String
 
 try:
     from gz.msgs10.pose_v_pb2 import Pose_V
@@ -67,7 +67,7 @@ class Recorder(Node):
                          "hata_xy_m;hata_yaw_deg;hiz_mps\n")
         self.f_ctl = open(f"{out_dir}/kontrol.csv", "w")
         self.f_ctl.write("t_sim;serit_v;serit_wz;arbiter_v;arbiter_wz;final_v;final_wz;"
-                         "steering_ref;speed_limit\n")
+                         "steering_ref;speed_limit;yan_sol_m;yan_sag_m;yan_koruma\n")
         self.f_plan = open(f"{out_dir}/planlama.csv", "w")
         self.f_plan.write("t_sim;gorev;steering_ref;speed_limit;turn_active;arrived;"
                           "park_mode;park_kalan_s\n")
@@ -102,6 +102,9 @@ class Recorder(Node):
         sub("/cmd_vel_lane", Twist, "serit_cmd")
         sub("/cmd_vel_raw", Twist, "arbiter_cmd")
         sub("/cmd_vel", Twist, "final_cmd")
+        # LiDAR yan boşluk koruması: [sol_m, sağ_m] ve kısıt ölçeği (1.0 = kısıt yok)
+        sub("/perception/side_clearance", Float32MultiArray, "yan_bosluk")
+        self.create_subscription(Float32, "/control/side_guard", self._side_guard_cb, qos)
 
         self.create_subscription(String, "/perception/decision_debug",
                                  self._decision_cb, qos)
@@ -120,7 +123,21 @@ class Recorder(Node):
                     math.hypot(msg.twist.twist.linear.x, msg.twist.twist.linear.y))
         if isinstance(msg, Twist):
             return (msg.linear.x, msg.angular.z)
+        if isinstance(msg, Float32MultiArray):
+            return tuple(float(v) for v in msg.data)
         return msg.data
+
+    def _side_guard_cb(self, msg):
+        scale = float(msg.data)
+        self.state["yan_koruma"] = scale
+        active = scale < 1.0
+        if self.state.get("_yan_koruma_aktif") != active:   # yalnız AÇIK/KAPALI geçişi
+            self.state["_yan_koruma_aktif"] = active
+            yb = self.state.get("yan_bosluk", ())
+            bos = f" (sol={yb[0]:.2f} m sağ={yb[1]:.2f} m)" if len(yb) >= 2 else ""
+            self.f_ev.write(f"[{self.t_sim():9.2f}] {'YAN-KORUMA':12s} | "
+                            f"{'AÇIK' if active else 'KAPALI'}{bos}\n")
+            self.f_ev.flush()
 
     def _gz_cb(self, msg):
         for p in msg.pose:
@@ -174,8 +191,11 @@ class Recorder(Node):
         fin = self.state.get("final_cmd", ("", ""))
         sref = self.state.get("steering_ref", "")
         slim = self.state.get("speed_limit", "")
+        yb = self.state.get("yan_bosluk", ())
+        ysol, ysag = (f"{yb[0]:.2f}", f"{yb[1]:.2f}") if len(yb) >= 2 else ("", "")
+        ykor = self.state.get("yan_koruma", "")
         self.f_ctl.write(f"{t:.2f};{lane[0]};{lane[1]};{raw[0]};{raw[1]};"
-                         f"{fin[0]};{fin[1]};{sref};{slim}\n")
+                         f"{fin[0]};{fin[1]};{sref};{slim};{ysol};{ysag};{ykor}\n")
         self.f_plan.write(f"{t:.2f};{self.state.get('gorev','')};{sref};{slim};"
                           f"{self.state.get('turn_active','')};"
                           f"{self.state.get('arrived','')};"

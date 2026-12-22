@@ -1033,6 +1033,14 @@ class PerceptionPipelineNode(Node):
             parts.append(f"Tabela: {len(self._last_sign_state.active_signs)} adet")
         if self._last_obstacle_state:
             parts.append(f"Engel: {self._last_obstacle_state.behavior_mode}")
+        if self._park_mode and self._last_park_state is not None:
+            _ps = self._last_park_state
+            _pd = f"{_ps.distance_m:.1f}m" if _ps.distance_m is not None else "?"
+            _pl = f"{_ps.lateral_m:+.2f}m" if _ps.lateral_m is not None else "?"
+            parts.append(
+                f"Park: {_ps.phase} d={_pd} lat={_pl} st={_ps.steering:+.2f} "
+                f"v={_ps.speed_ratio:.2f} ok={_ps.complete}"
+            )
         if parts:
             self.get_logger().info(' | '.join(parts), throttle_duration_sec=2.0)
 

@@ -92,6 +92,11 @@ class MissionManager:
             if self._park_started_at is None:
                 self._park_started_at = now_s
 
+        # Park girişi koridorunda (park_entry -> park) hızı yarıya (1.5 m/s) indir:
+        # S-dönüşünden çıkarken 3.0 m/s'ye fırlayıp park koridorunda salınım yapmasın.
+        if (is_park_entry or is_park_task) and not self._park_active:
+            dec.speed_cap_ratio = min(dec.speed_cap_ratio, 0.5)
+
         # Park tamamlandı sinyali gelirse park modunu kapat ve waypoint'i ilerlet
         if self._park_active and self._park_completed:
             self._park_active = False

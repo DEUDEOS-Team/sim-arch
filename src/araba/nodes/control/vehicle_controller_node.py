@@ -36,12 +36,23 @@ OVERRIDE > TURN > LANE > PLAN(şerit yok) > STOP.
 
 import json
 import math
+import os
+import sys
 import time
+
+_DIR = os.path.dirname(os.path.abspath(__file__))
+# Kurulumda modüller node ile aynı dizinde (lib/araba); kaynaktan çalışırken algorithms/ altında.
+_ALGORITHMS_DIR = os.path.normpath(os.path.join(_DIR, '..', '..', 'algorithms'))
+for _path in (_ALGORITHMS_DIR, _DIR):
+    if os.path.isdir(_path) and _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from std_msgs.msg import Bool, Float32, Float32MultiArray, String
+
+from side_clearance import limit_steer_for_clearance
 
 
 class VehicleControllerNode(Node):
@@ -58,12 +69,21 @@ class VehicleControllerNode(Node):
         # kilide ulaşmaya vakit bulur) ve geç-tetikleme kazancıyla dönüşü güvenilir yapar.
         self.declare_parameter("max_speed_mps", 3.0)
         self.declare_parameter("fallback_speed_mps", 1.95) # kavşak dönüşü/sürünme hızı (~7 km/h)
+        # Döner kavşak halkası (mission_planning /planning/roundabout_active): halka sabit
+        # ~7.5 m yarıçaplı, tekerlek açısı tam kilidin ~%40'ı; 1.95 m/s gereksiz yavaştı
+        # (tam_tur_7: halka ~15 sim s). Giriş/çıkıştaki keskin kısımlarda speed_controller'ın
+        # eğrilik tavanı hızı zaten kendiliğinden düşürür.
+        self.declare_parameter("roundabout_speed_mps", 2.5)
+        self.declare_parameter("roundabout_active_timeout_s", 1.0)
         # Tazelik pencereleri.
         # Şerit segmentasyonunun kısa kesintileri her ~2.5 s'de LANE->PLAN'a düşürüyordu;
         # PLAN modunda /cmd_vel_lane kullanılmadığından kaçınma ofseti de devre dışı
         # kalıyordu. 1.2 s sabır bu kesintileri köprüler.
+        # autonomous_control_node'un lane_lost_patience_s'inden (1.5 s) KISA kalmalı:
+        # o süre dolunca şerit düğümü sıfır Twist yayınlar; hakem hâlâ LANE'deyse
+        # araç yolun ortasında bir an durur.
         self.declare_parameter("lane_lost_patience_s", 1.2)  # son DOLU center_pts'ten itibaren
-        self.declare_parameter("lane_cmd_timeout_s", 0.5)
+        self.declare_parameter("lane_cmd_timeout_s", 1.0)
         # mission_planning'in yeniden-yayın zamanlayıcısı 5 Hz ama sim saatinde; RTF ~0.2'de
         # duvar saatinde ~1 Hz'e, yük altında daha da aşağı iniyor. Burada duvar saatiyle
         # bakıldığından düşük eşik yalanıp araç durup durup kalkıyordu. Plan referansı yavaş
@@ -104,6 +124,8 @@ class VehicleControllerNode(Node):
         self._fusion_stamp = 0.0
         self._turn_active = False
         self._turn_stamp = 0.0
+        self._roundabout_active = False
+        self._roundabout_stamp = 0.0
         self._maneuver_active = False
         self._maneuver_stamp = 0.0
         self._mode = ""                      # log için: LANE / PLAN / TURN / MANEUVER / OVERRIDE / STOP
@@ -115,6 +137,30 @@ class VehicleControllerNode(Node):
         self._avoid_stamp = 0.0
         self._avoid_log_t = 0.0
         self.declare_parameter("avoid_steer_timeout_s", 1.0)
+
+        # ── LiDAR yan boşluk koruması (side_clearance.py) ──
+        # Gövdenin bir yanında yapı (tünel duvarı, bariyer, direk) çok yakınsa O YÖNE
+        # verilen direksiyon kısılır; boşluk side_guard_stop_m altına inince o yöne hiç
+        # dönülmez. Tünel çıkışında TURN modu tam kilit sağ isterken gövdenin sağ-arka
+        # köşesi duvar ucuna giriyordu (tam_tur_4/5). LANE/PLAN/TURN'de uygulanır;
+        # OVERRIDE (park) ve MANEUVER (durak cebi) bilerek yapıya yanaşır, dokunulmaz.
+        # Koruma devredeyken hız side_guard_speed_mps ile sınırlanır, ama YALNIZ
+        # side_guard_speed_modes'taki modlarda (varsayılan TURN). speed_controller engel
+        # sınırını (static_avoid %35) bu hızın üstüne bir kez daha çarptığından, LANE'de
+        # koni yanından geçerken 1.0 x 0.35 = 0.35 m/s'ye düşüp koni bölümü 30 -> 42 s
+        # uzuyordu (tam_tur_6). Direksiyon kısıtı her üç modda da sürer.
+        self.declare_parameter("side_guard_enable", True)
+        self.declare_parameter("side_guard_stop_m", 0.25)
+        self.declare_parameter("side_guard_start_m", 0.6)
+        self.declare_parameter("side_guard_speed_mps", 1.0)
+        self.declare_parameter("side_guard_speed_modes", "TURN")  # virgüllü: "TURN,PLAN" vb.
+        self.declare_parameter("side_guard_timeout_s", 1.0)
+        self.declare_parameter("side_clearance_topic", "/perception/side_clearance")
+        self._side_left = float("inf")
+        self._side_right = float("inf")
+        self._side_stamp = 0.0
+        self._side_guard_active = False
+        self._side_log_t = 0.0
 
         self.create_subscription(
             Twist, str(self.get_parameter("lane_cmd_topic").value), self._lane_cmd_cb, 10)
@@ -128,9 +174,17 @@ class VehicleControllerNode(Node):
             Bool, str(self.get_parameter("turn_active_topic").value), self._turn_active_cb, 10)
         self.create_subscription(
             Bool, str(self.get_parameter("maneuver_active_topic").value), self._maneuver_active_cb, 10)
+        self.create_subscription(Bool, "/planning/roundabout_active", self._roundabout_active_cb, 10)
+
+        self.create_subscription(
+            Float32MultiArray, str(self.get_parameter("side_clearance_topic").value),
+            self._side_clearance_cb, 10)
 
         self._pub_cmd = self.create_publisher(
             Twist, str(self.get_parameter("cmd_out_topic").value), 10)
+        # Koruma ölçeği (1.0 = kısıt yok, 0.0 = o yöne direksiyon tamamen kesildi);
+        # rapor kaydedici ve teşhis için.
+        self._pub_side_guard = self.create_publisher(Float32, "/control/side_guard", 10)
 
         self.create_timer(0.05, self._tick)  # 20 Hz
         self.get_logger().info(
@@ -159,6 +213,10 @@ class VehicleControllerNode(Node):
         self._turn_active = bool(msg.data)
         self._turn_stamp = time.monotonic()
 
+    def _roundabout_active_cb(self, msg: Bool) -> None:
+        self._roundabout_active = bool(msg.data)
+        self._roundabout_stamp = time.monotonic()
+
     def _maneuver_active_cb(self, msg: Bool) -> None:
         self._maneuver_active = bool(msg.data)
         self._maneuver_stamp = time.monotonic()
@@ -176,6 +234,12 @@ class VehicleControllerNode(Node):
     def _avoid_steer_cb(self, msg: Float32) -> None:
         self._avoid_steer = float(msg.data)
         self._avoid_stamp = time.monotonic()
+
+    def _side_clearance_cb(self, msg: Float32MultiArray) -> None:
+        if len(msg.data) >= 2:
+            self._side_left = float(msg.data[0])
+            self._side_right = float(msg.data[1])
+            self._side_stamp = time.monotonic()
 
     # ── yardımcılar ──
     def _twist_to_ratio(self, t: Twist) -> float:
@@ -229,7 +293,14 @@ class VehicleControllerNode(Node):
         elif turn_ok and plan_ok and plan_speed_mps > 1e-3:
             # Kavşak dönüşü: rota belirgin yön değişimi istiyor — şerit görünse
             # bile planning steering_ref sürer, dönüş bitince LANE'e dönülür
-            v = min(self._fallback_speed, plan_speed_mps)
+            rb_ok = (
+                self._roundabout_active
+                and (now - self._roundabout_stamp)
+                < float(self.get_parameter("roundabout_active_timeout_s").value)
+            )
+            turn_speed = (float(self.get_parameter("roundabout_speed_mps").value)
+                          if rb_ok else self._fallback_speed)
+            v = min(turn_speed, plan_speed_mps)
             cmd = self._ratio_to_twist(self._plan_steer, v)
             mode = "TURN"
         elif lane_ok:
@@ -266,6 +337,43 @@ class VehicleControllerNode(Node):
                 self.get_logger().info(
                     f"KAÇINMA DÜZELTMESİ [{mode}] taban={base_ratio:+.2f} "
                     f"+ kaçınma={self._avoid_steer:+.2f} -> {new_ratio:+.2f}")
+
+        # ── LiDAR yan boşluk koruması (en son katman, moddan bağımsız) ──
+        guard_scale = 1.0
+        side_fresh = (now - self._side_stamp) < float(
+            self.get_parameter("side_guard_timeout_s").value)
+        if (bool(self.get_parameter("side_guard_enable").value) and side_fresh
+                and mode in ("LANE", "PLAN", "TURN") and float(cmd.linear.x) > 1e-3):
+            base_ratio = self._twist_to_ratio(cmd)
+            new_ratio, guard_scale = limit_steer_for_clearance(
+                base_ratio, self._side_left, self._side_right,
+                stop_m=float(self.get_parameter("side_guard_stop_m").value),
+                start_m=float(self.get_parameter("side_guard_start_m").value),
+            )
+            if guard_scale < 1.0:
+                v = float(cmd.linear.x)
+                speed_modes = {
+                    m.strip().upper()
+                    for m in str(self.get_parameter("side_guard_speed_modes").value).split(",")
+                    if m.strip()
+                }
+                if mode in speed_modes:
+                    v = min(v, float(self.get_parameter("side_guard_speed_mps").value))
+                cmd = self._ratio_to_twist(new_ratio, v)
+                if (now - self._side_log_t) > 0.5:
+                    self._side_log_t = now
+                    side = "SAĞ" if base_ratio > 0 else "SOL"
+                    gap = self._side_right if base_ratio > 0 else self._side_left
+                    self.get_logger().warn(
+                        f"YAN BOŞLUK KORUMASI [{mode}] {side} boşluk={gap:.2f} m: "
+                        f"direksiyon {base_ratio:+.2f} -> {new_ratio:+.2f}, hız<={v:.1f} m/s")
+        active = guard_scale < 1.0
+        if active != self._side_guard_active:
+            self._side_guard_active = active
+            self.get_logger().info(
+                f"YAN BOŞLUK KORUMASI {'AÇIK' if active else 'KAPALI'} "
+                f"(sol={self._side_left:.2f} m sağ={self._side_right:.2f} m)")
+        self._pub_side_guard.publish(Float32(data=float(guard_scale)))
 
         if mode != self._mode:
             self.get_logger().info(

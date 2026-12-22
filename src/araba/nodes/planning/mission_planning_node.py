@@ -35,7 +35,12 @@ from std_msgs.msg import Bool, Float32, String
 
 from deos_algorithms.geojson_mission_reader import GeoJsonMissionReader
 from deos_algorithms.mission_manager import MissionManager
-from deos_algorithms.route_graph import build_graph_from_centerlines_geojson, load_centerlines_geojson, nearest_node_id
+from deos_algorithms.route_graph import (
+    build_graph_from_centerlines_geojson,
+    iter_tunnel_directed_edges,
+    load_centerlines_geojson,
+    nearest_node_id,
+)
 from deos_algorithms.ros_topic_layout import build_deos_topics
 from deos_algorithms.route_planner import (
     advance_mission_index_by_position,
@@ -49,6 +54,64 @@ from deos_algorithms.waypoint_manager import GpsPosition
 GPS_TIMEOUT_SLOW_S = 2.0
 GPS_TIMEOUT_STOP_S = 5.0
 SPEED_DECAY_PER_SEC = 0.2
+
+# Tünel hız tavanı: "tünel" tabelasının hız sınırı tabela görüş alanından çıkınca
+# kalkıyordu (araç tünele girmeden ~2 s önce). Tünelde şerit maskesi karanlıkta
+# koptuğu için araç 3.0 m/s'de sağa ~1.2 m kayıp kenar çizgisini aşıyordu (tam_tur_4,
+# iki geçişte de). Tavan artık tabelaya değil haritaya bağlı: centerlines'ta
+# `tunnel: true` işaretli kenarın içinde, girişine yaklaşırken ve çıkışından sonra
+# kısa bir mesafe boyunca speed_limit bu orana indirilir (x max_speed_mps 3.0 -> 1.5 m/s).
+TUNNEL_SPEED_CAP_RATIO = 0.5
+TUNNEL_LATERAL_M = 2.5       # tünel içi: kenar doğrusuna yanal uzaklık (şeritler 3.4 m arayla)
+TUNNEL_APPROACH_M = 6.0      # girişe bu kadar kala ve girişe doğru gidiyorsa tavan başlar
+TUNNEL_APPROACH_HEADING_DEG = 60.0  # araç yönü ile girişe bakış açısı farkı bu kadar içindeyse
+TUNNEL_EXIT_M = 3.0          # çıkıştan sonra tavanın sürdüğü mesafe
+
+
+def tunnel_segments_xy(graph, to_xy) -> list[tuple[float, float, float, float]]:
+    """Graph'taki yönlü tünel kenarlarını yerel (x, y) metre segmentlerine çevirir.
+
+    to_xy(lat, lon) -> (x, y). Dönen her öğe (ax, ay, bx, by): a = giriş, b = çıkış.
+    """
+    if graph is None:
+        return []
+    by_id = {n.id: n for n in graph.nodes}
+    segs: list[tuple[float, float, float, float]] = []
+    for e in iter_tunnel_directed_edges(graph):
+        nu, nv = by_id.get(int(e.u)), by_id.get(int(e.v))
+        if nu is None or nv is None:
+            continue
+        ax, ay = to_xy(float(nu.lat), float(nu.lon))
+        bx, by = to_xy(float(nv.lat), float(nv.lon))
+        if math.hypot(bx - ax, by - ay) < 1e-3:
+            continue
+        segs.append((ax, ay, bx, by))
+    return segs
+
+
+def in_tunnel_speed_zone(x: float, y: float, heading_deg: float, segs) -> bool:
+    """Araç (x, y, pusula yönü: 0=K, 90=D) tünel hız bölgesinde mi?
+
+    Bölge: kenarın içi (+ çıkıştan sonra TUNNEL_EXIT_M) yanal TUNNEL_LATERAL_M içinde,
+    ya da girişe TUNNEL_APPROACH_M içinde ve araç girişe doğru gidiyorsa. Giriş tünel
+    kenarına dik bir kavşak dönüşüyle yapılabildiği için yaklaşma radyal ölçülür.
+    """
+    for ax, ay, bx, by in segs:
+        dx, dy = bx - ax, by - ay
+        length = math.hypot(dx, dy)
+        ux, uy = dx / length, dy / length
+        px, py = x - ax, y - ay
+        t = px * ux + py * uy                  # kenar boyunca ilerleme (m)
+        lat = abs(px * uy - py * ux)           # kenar doğrusuna yanal uzaklık (m)
+        if 0.0 <= t <= length + TUNNEL_EXIT_M and lat <= TUNNEL_LATERAL_M:
+            return True
+        d_entry = math.hypot(px, py)
+        if d_entry <= TUNNEL_APPROACH_M:
+            bearing = math.degrees(math.atan2(-px, -py))   # araçtan girişe pusula açısı
+            diff = abs((bearing - heading_deg + 180.0) % 360.0 - 180.0)
+            if diff <= TUNNEL_APPROACH_HEADING_DEG:
+                return True
+    return False
 # Hıza-orantılı kontrol: araç bu kadar yol aldıysa kontrolü odom pozuyla yeniden
 # koştur (ZAMAN değil KONUM çözünürlüğü sabit -> hız arttıkça güncelleme sıklaşır).
 # 0.25 m: 2 m/s'de ~8 Hz, 4 m/s'de ~16 Hz. GPS tek başına ~0.9 Hz idi (geç dönüş).
@@ -58,6 +121,8 @@ TURN_RULE_APPLY_DISTANCE_M = 8.0
 # temizleme sinyali yollarız; yoksa kısıt yapışkan kalıp sonraki kavşakları da bloklar.
 INTERSECTION_PASSED_HYST_M = 4.0
 TURN_PERM_CLEAR_GRACE_S = 1.0  # geçiş sonrası bayat turn_permissions'ı yok sayma süresi (duvar saati)
+# Kısıt ilk görüldükten sonra hiçbir kavşağa bağlanamadan bu kadar yol alınırsa bayat say ve temizle
+TURN_PERM_MAX_TRAVEL_M = 20.0
 
 # Kavşak dönüş önceliği (/planning/turn_active): rotanın sıradaki bacağı belirgin bir
 # yön değişimi istiyorsa vehicle_controller şerit görünse bile PLAN referansını sürer.
@@ -71,32 +136,45 @@ TURN_LATE_MAX_GAIN = 1.8         # kazanç tavanı
 # Dönüş çıkış eşiği yöne göre ayrı: sağ dönüşü erken bitirmek gerekiyor (tünel girişinde
 # uzun süren kırış duvara sürtüyor), ama aynı erken bitirmeyi sola uygularsak 90°'lik sol
 # dönüş yarıda kalıyor. Sağda erken bırak, solda yayın sonuna kadar dön.
-TURN_EXIT_ALIGN_DEG = 25.0       # SOL (ve varsayılan): tam dönsün
-TURN_EXIT_ALIGN_DEG_RIGHT = 62.0 # SAĞ: erken bırak (tünel girişinde duvara sürtmesin)
+TURN_EXIT_ALIGN_DEG = 35.0       # SOL (ve varsayılan): 10 -> 35° (tekerlek sönümü yüzünden 90°'yi aşıp sola taşmasın)
+TURN_EXIT_ALIGN_DEG_RIGHT = 35.0 # SAĞ: 62° erken bırakıp sol şeride taşıyordu, 28°+R=3.4 sağa yakındı -> 35° orta nokta
 
 # Kavşak dönüş yayı: köşe waypoint'ine kilitlenmek yerine giriş/çıkış bacaklarına teğet
 # bir daire yayı çizip onu izliyoruz. Köşeye nişan almak, hedef tam önde olduğundan köşe
 # üstüne binene kadar sıfır direksiyon üretiyor, sonra ani tam kilitle şerit dışına taşıyordu.
 TURN_ARC_RADIUS_M = 4.0          # yay yarıçapı (min dönüş yarıçapı ~2.9 m + takip marjı)
+# Tünel çıkışındaki kavşak (gelen kenar `tunnel: true`): R=4.0 m yayı köşeden 4 m önce
+# (tünel duvarının ~2 m içinde) başlatıp sağ-arka köşeyi duvar ucuna yaklaştırıyor, yan
+# koruma direksiyonu kısınca çıkış karşı şeride taşıyordu (tam_tur_12: x_max=21.36 m).
+# R=3.0 m tünel içinde 1 m daha düz tutup duvar ucundan ≥0.65 m açıkla döner (#4 girişi etkilenmez).
+TURN_ARC_TUNNEL_EXIT_RADIUS_M = 3.0
 TURN_ARC_LOOKAHEAD_M = 2.5       # yay üzerinde nişan alınan ileri nokta
+TURN_BLOCK_SIDE_THR_DEG = 35.0   # kavşak çıkış yön sınıflandırma eşiği (25° viraj/durak sapmasını yanlış kesiyordu)
 TURN_ARC_PRE_M = 12.0            # yay öncesi düz koşu (yaklaşırken projeksiyon için)
 TURN_ARC_POST_M = 8.0            # yay sonrası düz koşu (çıkışta lookahead için)
 # Sağ dönüşte yay, çıkış teğetine bu kadar kala bırakılır: son metrelerde direksiyon
 # zaten açılıyor, kalan hizalanmayı şerit takibi toparlar. Solda 0 (yay sonuna kadar dön).
 TURN_ARC_RELEASE_LEAD_M = 0.0        # SOL / varsayılan
-TURN_ARC_RELEASE_LEAD_RIGHT_M = 3.0  # SAĞ (tünel dönüşü: yayı daha erken bırak)
+TURN_ARC_RELEASE_LEAD_RIGHT_M = 0.0  # SAĞ: 3.0 -> 0.0 (erken bırakıp ters şeride taşma)
+TURN_ARC_POST_MAX_HOLD_M = 6.0       # Çıkış uzantısı sonu emniyeti (hiza sağlanmasa da bırak)
 
 # Döner kavşak izinin yarıçapı. Haritanın merkez çizgisi düğümleri halkanın iç kenarına
 # (r≈6.5-7.1 m) yapışık; araç yarı genişliği 0.8 m olunca iç tekerlek orta adaya ~0.4 m
 # kalıyor ve dönüşte biraz kesince adaya çıkıyor. Sürülebilir bant 5.3-10.7 m; izi bandın
 # ortasına (8 m) kaydırınca iki yana da ~2.7 m pay kalıyor.
 RB_LANE_RADIUS_M = 8.0
+# Döner kavşak Pure Pursuit bakış mesafesi: 2.5 m kavşak yayında iyi ama uzun düz
+# girişli döner kavşakta +1.00 -> -0.64 -> +1.00 S-salınımı yapıyordu; 4.2 m yumuşatır.
+RB_LOOKAHEAD_M = 4.2
+# Döner kavşak devralma mesafesi: 10 m yerine 13.5 m'de devralarak kavşak ağzındaki
+# 3 m'lik pencerede LANE modunun sola kayıp şerit kaybetmesini engeller.
+RB_ENGAGE_DISTANCE_M = 13.5
 # Köşe kesme sınırı: yay apeksi köşe düğümünün en fazla bu kadar içinden geçsin (şerit
 # yarı genişliği 1.45 - araç yarısı ~0.65 - pay). Aşarsa yay açıortay boyunca dışa kaydırılır;
 # bu kayma giriş/çıkış hattını yandan en fazla TURN_ARC_MAX_OUT_SWING_M öteler (dıştan al,
 # içten çık).
 TURN_ARC_MAX_INNER_CUT_M = 0.7
-TURN_ARC_MAX_OUT_SWING_M = 0.65
+TURN_ARC_MAX_OUT_SWING_M = 0.20  # 0.65 -> 0.20: karşı şeride geniş açılmadan hafif giriş payı
 EARTH_R_M = 6371000.0
 WHEELBASE_M = 1.675              # araç dingil mesafesi (URDF)
 MAX_STEER_RAD = 0.5236           # tam kilit tekerlek açısı (vehicle_controller ile aynı)
@@ -120,6 +198,10 @@ DURAK_HOLD_S = 3.0             # cepte bekleme (duvar saati; izleyicinin gördü
 # sonra cebe girsin diye en yakın yaklaşım mesafesine göre kapı. Varış yarıçapından ve
 # şeridin levhaya yanal uzaklığından bağımsızdır.
 DURAK_PAST_M = 1.5
+# Durak cebi manevrası (~10-12 m) tamamlandığında aracın arkasında kalmış yakın ara
+# rota noktalarını (checkpoint) otomatik atlama sınırları (görev noktaları asla atlanmaz).
+DURAK_POST_SKIP_MAX_M = 15.0
+DURAK_POST_SKIP_BEHIND_DEG = 95.0
 
 # Rotadan sapma bekçisi: aktif hedefe mesafe, o hedef için görülen minimumdan bu kadar
 # artarsa dönüş kaçırılmış demektir -> mevcut konumdan rota yeniden planlanır.
@@ -343,6 +425,18 @@ class MissionPlanningNode(Node):
         _m = _A * (1.0 - _E2) / (1.0 - _E2 * _s2) ** 1.5
         self._m_per_deg_lat = math.radians(1.0) * _m       # final_odom ile AYNI (WGS84)
         self._m_per_deg_lon = math.radians(1.0) * _n * math.cos(_dlat)
+        # Tünel hız bölgesi (bkz. TUNNEL_SPEED_CAP_RATIO): KONUM logundaki x/y ile aynı projeksiyon.
+        self._tunnel_segs = tunnel_segments_xy(
+            self._route_graph,
+            lambda lat, lon: ((lon - self._datum_lon_deg) * self._m_per_deg_lon,
+                              (lat - self._datum_lat_deg) * self._m_per_deg_lat),
+        )
+        self._in_tunnel_zone = False
+        if self._tunnel_segs:
+            self.get_logger().info(
+                f"Tünel hız tavanı: {len(self._tunnel_segs)} tünel kenarı, "
+                f"tavan={TUNNEL_SPEED_CAP_RATIO:.2f} (giriş öncesi {TUNNEL_APPROACH_M:.0f} m, "
+                f"çıkış sonrası {TUNNEL_EXIT_M:.0f} m)")
         self._odom_lat: float | None = None
         self._odom_lon: float | None = None
         self._last_turn_dist_m: float = 999.0   # son wp mesafesi (odom taze direksiyon için)
@@ -361,6 +455,7 @@ class MissionPlanningNode(Node):
         # ilerlemede yeniden kurulup route_unstable ile dönüşü öldürüyordu). Sadece kısıt
         # DEĞİŞİRSE (yeni/başka tabela) yeni replan. Kısıt kalkınca sıfırlanır.
         self._replanned_restr_sig: tuple | None = None
+        self._replanned_restr_node: int | None = None
         # Durak cebi manevrası durumu (bkz. _durak_step)
         self._maneuver_active = False
         self._durak_phase = "idle"        # idle | giris | duzel_in | bekle | cikis | duzel_out
@@ -372,6 +467,8 @@ class MissionPlanningNode(Node):
         self._restr_junction: tuple[float, float] | None = None
         self._restr_junction_min_d: float = float("inf")
         self._turn_perm_ignore_until: float = 0.0
+        self._turn_perm_origin: tuple[float, float] | None = None
+        self._turn_perm_origin_sig: tuple | None = None
 
         self.create_subscription(NavSatFix, str(self.get_parameter("gps_fix_topic").value), self._gps_cb, 10)
         self.create_subscription(Imu, str(self.get_parameter("imu_topic").value), self._imu_cb, 10)
@@ -395,6 +492,9 @@ class MissionPlanningNode(Node):
         self._pub_turn_active = self.create_publisher(
             Bool, str(self.get_parameter("planning_turn_active_topic").value), 10
         )
+        # Dönüş önceliği döner kavşak halkası için mi? vehicle_controller halkada kavşak
+        # dönüşünden ayrı (daha yüksek) bir hız tavanı kullanır (roundabout_speed_mps).
+        self._pub_roundabout_active = self.create_publisher(Bool, "/planning/roundabout_active", 10)
         self._pub_intersection_passed = self.create_publisher(
             Bool, str(self.get_parameter("planning_intersection_passed_topic").value), 10
         )
@@ -433,19 +533,59 @@ class MissionPlanningNode(Node):
             return set()
 
         edges = self._route_graph.adj.get(int(cur_node), [])
-        if not edges:
+        # Tek çıkışlı düğüm kavşak değildir (düz yol / durak önü / basit viraj);
+        # tek çıkışı bloklamak her zaman no_route üretir.
+        if len(edges) < 2:
             return set()
 
+        # Kavşak yaklaşma yönü: anlık araç yönü virajda veya durak cebine girip
+        # çıkarken ±25–70° sapabildiği için düz çıkışı yanlışlıkla "sol/sağ"
+        # sınıflandırıp tüm çıkışları kapatabiliyordu (no_route). Önce aktif
+        # plandaki gelen kenarın, yoksa grafın gelen kenarlarından araç yönüne en
+        # yakın olanın pusula açısını referans al.
+        ref_heading: float | None = None
+        pts = getattr(self, "_plan_points", None) or []
+        if len(pts) >= 2:
+            prev_nid = int(nearest_node_id(self._route_graph, lat=float(pts[0].lat), lon=float(pts[0].lon)))
+            for p in pts[1:]:
+                nid = int(nearest_node_id(self._route_graph, lat=float(p.lat), lon=float(p.lon)))
+                if nid == prev_nid:
+                    continue
+                if nid == int(cur_node):
+                    nu = by_id.get(prev_nid)
+                    if nu is not None:
+                        ref_heading = _bearing_deg(nu.lat, nu.lon, n0.lat, n0.lon)
+                        break
+                prev_nid = nid
+
+        if ref_heading is None:
+            ref_heading = float(heading_deg)
+            best_in_diff = 80.0
+            for u_id, out_list in self._route_graph.adj.items():
+                nu = by_id.get(int(u_id))
+                if nu is None:
+                    continue
+                for ie in out_list:
+                    if int(ie.v) != int(cur_node):
+                        continue
+                    b_in = _bearing_deg(nu.lat, nu.lon, n0.lat, n0.lon)
+                    diff = abs(_angle_diff_deg(b_in, float(heading_deg)))
+                    if diff < best_in_diff:
+                        best_in_diff = diff
+                        ref_heading = b_in
+
         blocked: set[tuple[int, int]] = set()
-        straight_thr = 25.0
-        side_thr = 25.0
+        straight_thr = TURN_BLOCK_SIDE_THR_DEG
+        side_thr = TURN_BLOCK_SIDE_THR_DEG
+        edge_rels: list[tuple[float, tuple[int, int]]] = []
 
         for e in edges:
             n1 = by_id.get(int(e.v))
             if n1 is None:
                 continue
             b = _bearing_deg(n0.lat, n0.lon, n1.lat, n1.lon)
-            rel = _angle_diff_deg(b, float(heading_deg))  # + => right, - => left
+            rel = _angle_diff_deg(b, ref_heading)  # + => right, - => left
+            edge_rels.append((abs(rel), (int(e.u), int(e.v))))
 
             is_left = rel <= -side_thr
             is_right = rel >= side_thr
@@ -471,7 +611,38 @@ class MissionPlanningNode(Node):
             if (not straight_ok) and is_straight:
                 blocked.add((int(e.u), int(e.v)))
 
+        # Emniyet: düz gitmek yasak değilken (sola/sağa dönülmez) tüm çıkışların
+        # yanlışlıkla bloke edilmesini engelle (ref_heading'e en yakın çıkışı aç).
+        if forced is None and straight_ok and edge_rels and len(blocked) >= len(edge_rels):
+            edge_rels.sort(key=lambda item: item[0])
+            blocked.discard(edge_rels[0][1])
+
         return blocked
+
+    def _remaining_plan_uses_any_edge(
+        self,
+        wp_idx: int,
+        blocked_edges: set[tuple[int, int]],
+        cur_node: int | None = None,
+    ) -> bool:
+        """Aktif planda wp_idx ve sonrası bloke edilen yönlü kenarlardan herhangi birini kullanıyor mu?"""
+        if not blocked_edges or self._route_graph is None:
+            return False
+        pts = getattr(self, "_plan_points", None) or []
+        if not pts:
+            return False
+        start_i = max(0, min(len(pts) - 1, int(wp_idx) - 1))
+        prev_nid = int(nearest_node_id(self._route_graph, lat=float(pts[start_i].lat), lon=float(pts[start_i].lon)))
+        if wp_idx <= 0 and cur_node is not None and int(cur_node) != prev_nid:
+            if (int(cur_node), prev_nid) in blocked_edges:
+                return True
+        for p in pts[start_i + 1 :]:
+            nid = int(nearest_node_id(self._route_graph, lat=float(p.lat), lon=float(p.lon)))
+            if nid != prev_nid:
+                if (prev_nid, nid) in blocked_edges:
+                    return True
+                prev_nid = nid
+        return False
 
     def _go_cb(self, msg: Bool) -> None:
         self._go_ok = bool(msg.data)
@@ -509,6 +680,48 @@ class MissionPlanningNode(Node):
             and bool(perm.get("right", True))
         )
 
+    def _clear_turn_restriction(self, reason: str) -> None:
+        """Aktif tabela dönüş kısıtını temizle ve perception'a kavşak-geçildi bildir."""
+        self._pub_intersection_passed.publish(Bool(data=True))
+        self._turn_perm = None
+        self._turn_perm_ignore_until = time.monotonic() + TURN_PERM_CLEAR_GRACE_S
+        self._restr_junction = None
+        self._restr_junction_min_d = float("inf")
+        self._turn_perm_origin = None
+        self._turn_perm_origin_sig = None
+        self._replanned_restr_sig = None
+        self._replanned_restr_node = None
+        self.get_logger().warn(f"KAVŞAK GEÇİLDİ: tabela dönüş kısıtları temizlendi ({reason})")
+
+    def _find_restriction_junction(self, pos, wp_state) -> tuple[float, float, float] | None:
+        """
+        Aktif dönüş kısıtının bağlanacağı kavşak koordinatını bul -> (lat, lon, dist_m).
+        Önce current_wp kontrol edilir; durak (STOP) veya ara nokta üzerindeyken
+        yakındaki kavşağın kaçırılmaması için önümüzdeki plan noktaları da taranır.
+        """
+        cur = wp_state.current_wp
+        if cur is not None:
+            d_cur = float(wp_state.distance_to_wp_m)
+            if d_cur <= TURN_RULE_APPLY_DISTANCE_M and self._is_junction(cur):
+                return (float(cur.lat), float(cur.lon), d_cur)
+
+        plan_pts = getattr(self, "_plan_points", None)
+        wp_idx = getattr(wp_state, "wp_index", None)
+        if plan_pts and wp_idx is not None:
+            best = None
+            start_i = max(0, int(wp_idx))
+            end_i = min(len(plan_pts), start_i + 5)
+            for cand in plan_pts[start_i:end_i]:
+                if not self._is_junction(cand):
+                    continue
+                ex, ny = self._ll_to_enu_m(pos.lat, pos.lon, float(cand.lat), float(cand.lon))
+                d = math.hypot(ex, ny)
+                if d <= TURN_RULE_APPLY_DISTANCE_M and (best is None or d < best[2]):
+                    best = (float(cand.lat), float(cand.lon), d)
+            if best is not None:
+                return best
+        return None
+
     def _track_restriction_junction(self, pos, wp_state) -> None:
         """
         Aktif dönüş kısıtını, uygulandığı KAVŞAK waypoint'ine bağlar; araç o
@@ -516,33 +729,44 @@ class MissionPlanningNode(Node):
         intersection_passed yayınlar (traffic_sign_logic bekleyen kısıtları
         temizler). Kısıt koordinata bağlandığından waypoint ilerlese de takip sürer.
         """
-        if self._restr_junction is None:
-            if (
-                self._turn_perm is None
-                or not self._perm_is_restrictive(self._turn_perm)
-                or wp_state.current_wp is None
-                or float(wp_state.distance_to_wp_m) > TURN_RULE_APPLY_DISTANCE_M
-                or not self._is_junction(wp_state.current_wp)
-            ):
-                return
-            self._restr_junction = (float(wp_state.current_wp.lat), float(wp_state.current_wp.lon))
-            self._restr_junction_min_d = float(wp_state.distance_to_wp_m)
-            self.get_logger().info(
-                f"Dönüş kısıtı kavşağa bağlandı: ({self._restr_junction[0]:.7f}, {self._restr_junction[1]:.7f})"
-            )
+        if self._turn_perm is None or not self._perm_is_restrictive(self._turn_perm):
+            if self._restr_junction is None:
+                self._turn_perm_origin = None
+                self._turn_perm_origin_sig = None
             return
+
+        if self._restr_junction is None:
+            sig = self._restr_sig()
+            origin = getattr(self, "_turn_perm_origin", None)
+            origin_sig = getattr(self, "_turn_perm_origin_sig", None)
+            if origin is None or origin_sig != sig:
+                self._turn_perm_origin = (float(pos.lat), float(pos.lon))
+                self._turn_perm_origin_sig = sig
+                origin = self._turn_perm_origin
+
+            hit = self._find_restriction_junction(pos, wp_state)
+            if hit is not None:
+                self._restr_junction = (hit[0], hit[1])
+                self._restr_junction_min_d = float(hit[2])
+                self.get_logger().info(
+                    f"Dönüş kısıtı kavşağa bağlandı: ({self._restr_junction[0]:.7f}, {self._restr_junction[1]:.7f})"
+                )
+                return
+
+            # Emniyet ağı: kısıt hiçbir kavşağa bağlanamadan uzun mesafe taşındıysa
+            # bayat sayıp temizle (sonraki ilgisiz kavşakların dönüşünü zehirlemesin).
+            ox, oy = self._ll_to_enu_m(pos.lat, pos.lon, origin[0], origin[1])
+            if math.hypot(ox, oy) >= TURN_PERM_MAX_TRAVEL_M:
+                self._clear_turn_restriction("max_travel_exceeded")
+            return
+
         ex, ny = self._ll_to_enu_m(pos.lat, pos.lon, self._restr_junction[0], self._restr_junction[1])
         d = math.hypot(ex, ny)
         if d < self._restr_junction_min_d:
             self._restr_junction_min_d = d
             return
         if d >= self._restr_junction_min_d + INTERSECTION_PASSED_HYST_M:
-            self._pub_intersection_passed.publish(Bool(data=True))
-            self._turn_perm = None
-            self._turn_perm_ignore_until = time.monotonic() + TURN_PERM_CLEAR_GRACE_S
-            self._restr_junction = None
-            self._restr_junction_min_d = float("inf")
-            self.get_logger().warn("KAVŞAK GEÇİLDİ: tabela dönüş kısıtları temizlendi (intersection_passed)")
+            self._clear_turn_restriction("intersection_passed")
 
     def _decision_debug_cb(self, msg: String) -> None:
         # decision_debug JSON: {final: {...}, candidates: [...], entry_blocked: bool, ...}
@@ -596,7 +820,70 @@ class MissionPlanningNode(Node):
         de = math.radians(float(lon) - float(lon0)) * EARTH_R_M * math.cos(math.radians(float(lat0)))
         return de, dn
 
-    def _build_turn_arc(self, cur, nxt, leg_in_deg: float, turn_deg: float) -> None:
+    def _is_tunnel_exit_corner(self, cur, prev, leg_in_deg: float) -> bool:
+        """Dönüş köşesi (cur), haritadaki bir `tunnel: true` kenarının çıkış ucu mu?"""
+        graph = getattr(self, "_route_graph", None)
+        if graph is None or cur is None:
+            return False
+        try:
+            v = int(nearest_node_id(graph, lat=float(cur.lat), lon=float(cur.lon)))
+            u = (
+                int(nearest_node_id(graph, lat=float(prev.lat), lon=float(prev.lon)))
+                if prev is not None
+                else None
+            )
+        except Exception:
+            return False
+        by_id = {n.id: n for n in graph.nodes}
+        for e in iter_tunnel_directed_edges(graph):
+            if int(e.v) != v:
+                continue
+            if u is not None and int(e.u) == u:
+                return True
+            nu = by_id.get(int(e.u))
+            nv = by_id.get(int(e.v))
+            if nu is not None and nv is not None:
+                b_edge = _bearing_deg(nu.lat, nu.lon, nv.lat, nv.lon)
+                if abs(_angle_diff_deg(b_edge, float(leg_in_deg))) <= 25.0:
+                    return True
+        return False
+
+    def _straight_exit_len_m(self, idx: int, leg_out_deg: float) -> float:
+        """Çıkış bacağı boyunca aynı yönde (±15°) devam eden düz yol uzunluğu (m).
+
+        Ara kavşak/görev düğümü yüzünden bölünmüş düz çıkışlarda (ör. park girişi
+        73->70->95->96: 3.4+3.0+15.4=21.8 m) yalnız ilk 3.4 m segmente bakmak yay
+        yarıçapını R=2.04 m'ye (R_min=2.9 m altına) ezip dönüşü geciktiriyordu.
+        Döner kavşak düğümüne girince durur.
+        """
+        pts = getattr(self, "_plan_points", None) or []
+        if idx < 0 or idx >= len(pts) - 1:
+            return 0.0
+        total = 0.0
+        for k in range(idx, len(pts) - 1):
+            a, b = pts[k], pts[k + 1]
+            if k > idx and self._is_roundabout_pt(b):
+                break
+            ex, ny = self._ll_to_enu_m(float(b.lat), float(b.lon), float(a.lat), float(a.lon))
+            seg = math.hypot(ex, ny)
+            if seg < 0.2:
+                continue
+            b_seg = _bearing_deg(float(a.lat), float(a.lon), float(b.lat), float(b.lon))
+            if abs(_angle_diff_deg(b_seg, float(leg_out_deg))) > 15.0:
+                break
+            total += seg
+        return total
+
+    def _build_turn_arc(
+        self,
+        cur,
+        nxt,
+        leg_in_deg: float,
+        turn_deg: float,
+        *,
+        radius_m: float | None = None,
+        straight_exit_m: float | None = None,
+    ) -> None:
         """
         Giriş/çıkış bacaklarına teğet dairesel yay üretir: dönüş, köşe noktası yerine
         giriş->çıkış arasında tanımlı bir rota üzerinden takip edilir. Yay köşeden önce
@@ -614,9 +901,10 @@ class MissionPlanningNode(Node):
         u_in = (math.sin(b_in), math.cos(b_in))          # pusula -> ENU birim vektör
         u_out = (ex / leg_out_len, ny / leg_out_len)
         theta = math.radians(min(170.0, abs(float(turn_deg))))
-        r = TURN_ARC_RADIUS_M
+        r = float(radius_m) if radius_m is not None else TURN_ARC_RADIUS_M
         t = r * math.tan(theta / 2.0)
-        t_max = max(2.0, 0.6 * leg_out_len)              # çıkış bacağından taşma
+        eff_exit_len = max(leg_out_len, float(straight_exit_m)) if straight_exit_m is not None else leg_out_len
+        t_max = max(2.0, 0.6 * eff_exit_len)             # çıkış bacağından taşma
         if t > t_max:
             t = t_max
             r = t / math.tan(theta / 2.0)
@@ -661,7 +949,9 @@ class MissionPlanningNode(Node):
             s_exit += math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
         n_post = max(1, int(TURN_ARC_POST_M / 2.0))
         for i in range(1, n_post + 1):
-            pts.append((t2[0] + u_out[0] * 2.0 * i, t2[1] + u_out[1] * 2.0 * i))
+            fwd = 2.0 * i
+            scale = max(0.0, 1.0 - fwd / TURN_ARC_POST_M)
+            pts.append((ox * scale + u_out[0] * (t + fwd), oy * scale + u_out[1] * (t + fwd)))
         self._turn_path = pts
         self._turn_path_origin = (lat0, lon0)
         self._turn_arc_s_exit = s_exit
@@ -671,12 +961,21 @@ class MissionPlanningNode(Node):
         """GEÇ tetiklenen kavşak dönüşünde steer kazancı. Köşe ancak önceki wp geçilince
         current olduğundan dönüş ~6 m kala başlıyor (10 m yerine); yakınlıkla orantılı
         güçlendirme catch-up sağlar. Roundabout muaf.
+        Yay çıkışına (T2) son 2.5 m kala kazanç yumuşakça 1.0x'e iner; böylece çıkışta
+        tam kilit (-1.00) ile şerit takibine teslim edip karşı şeride savurma önlenir.
         Kazanç = clamp(TURN_ENGAGE_REF / engage_dist, 1.0, TURN_LATE_MAX_GAIN).
           10 m -> 1.00x,  6 m -> 1.67x,  ≤5.6 m -> 1.80x (tavan)."""
         if self._turn_is_roundabout or self._turn_engage_dist is None:
             return 1.0
         d = max(1.0, float(self._turn_engage_dist))
-        return max(1.0, min(TURN_LATE_MAX_GAIN, TURN_ENGAGE_REF / d))
+        gain = max(1.0, min(TURN_LATE_MAX_GAIN, TURN_ENGAGE_REF / d))
+        s_exit = float(getattr(self, "_turn_arc_s_exit", 0.0) or 0.0)
+        s_here = float(getattr(self, "_turn_arc_s_here", 0.0) or 0.0)
+        if s_exit > 0.0 and s_here > (s_exit - 2.5):
+            # s_exit - 2.5 -> tam kazanç; s_exit ve sonrası -> 1.00x
+            rem = max(0.0, (s_exit - s_here) / 2.5)
+            gain = 1.0 + (gain - 1.0) * rem
+        return gain
 
     def _turn_arc_steering(self, pos: GpsPosition) -> float | None:
         """Dönüş yayı üzerinde lookahead noktasına nişan + yaydan yanal sapma düzeltmesi."""
@@ -705,7 +1004,8 @@ class MissionPlanningNode(Node):
         total_s = s_acc
         _, s_here, seg_u, proj = best
         self._turn_arc_s_here = float(s_here)
-        s_target = min(total_s, s_here + TURN_ARC_LOOKAHEAD_M)
+        lookahead = RB_LOOKAHEAD_M if self._turn_is_roundabout else TURN_ARC_LOOKAHEAD_M
+        s_target = min(total_s, s_here + lookahead)
         tx, ty = pts[-1]
         s_acc = 0.0
         for i in range(len(pts) - 1):
@@ -724,10 +1024,15 @@ class MissionPlanningNode(Node):
         ld = max(1.0, math.hypot(tx - px, ty - py))
         kappa = 2.0 * math.sin(alpha) / ld
         delta = math.atan(kappa * WHEELBASE_M)           # + = sağ teker açısı
-        # GEÇ tetikleme telafisi: yakın başlayan dönüşte steer'i güçlendir (yalnız
-        # kavşak; roundabout muaf). Kazanç pure-pursuit TALEBİYLE ölçeklenir — hizalanınca
-        # talep küçülür, kazanç etkisiz kalır (kendini sınırlar), çıkışta aşırı kırış yok.
-        steer = delta / MAX_STEER_RAD * self._turn_late_gain()
+        # GEÇ tetikleme telafisi: yakın başlayan dönüşte YALNIZ dönüş yönündeki
+        # steer'i güçlendir (roundabout muaf). Dönüşün tersine anlık düzeltmeleri
+        # (ör. sola dönüş başında sağa kırma) 1.8x büyütüp tekeri ters yöne kilitlemesin.
+        raw_steer = delta / MAX_STEER_RAD
+        turn_is_right = bool(getattr(self, "_turn_is_right", False))
+        same_dir = (raw_steer > 0.0 and turn_is_right) or (
+            raw_steer < 0.0 and not turn_is_right
+        )
+        steer = raw_steer * (self._turn_late_gain() if same_dir else 1.0)
         return max(-1.0, min(1.0, steer))
 
     def _is_roundabout_pt(self, p) -> bool:
@@ -756,21 +1061,28 @@ class MissionPlanningNode(Node):
         if len(pts) < 2:
             return
         # ── HALKA İZİNİ DIŞARI KAYDIR (bkz. RB_LANE_RADIUS_M) ──
-        # Yalnız halka düğümleri kaydırılır; giriş/çıkış bacakları yerinde kalır,
-        # pure-pursuit aradaki geçişi yumuşatır. Yan etki (istenen): araç halkaya
-        # daha erken/daha geniş girer — "kavşağa biraz mesafe koyarak dön".
+        # Yalnız halka düğümleri kaydırılır; giriş/çıkış bacakları yerinde kalır.
+        # İlk ve son 2 halka düğümü kademeli (0.25 -> 0.75 -> 1.00) rampalanır ki
+        # girişte/çıkışta ani +1.2 m zıplama ve S-salınımı oluşmasın; halka gövdesi
+        # tam RB_LANE_RADIUS_M (8.0 m) bandında kalır.
         if self._rb_center_ll is not None:
             ccx, ccy = self._ll_to_enu_m(self._rb_center_ll[0], self._rb_center_ll[1],
                                          lat0, lon0)
-            for i, p in enumerate(seg):
-                if not self._is_roundabout_pt(p):
-                    continue
+            rb_indices = [i for i, p in enumerate(seg) if self._is_roundabout_pt(p)]
+            n_rb = len(rb_indices)
+            for pos_in_rb, i in enumerate(rb_indices):
                 dx, dy = pts[i][0] - ccx, pts[i][1] - ccy
                 r = math.hypot(dx, dy)
                 if r < 1e-6:
                     continue
-                pts[i] = (ccx + dx / r * RB_LANE_RADIUS_M,
-                          ccy + dy / r * RB_LANE_RADIUS_M)
+                if n_rb >= 5:
+                    dist_edge = min(pos_in_rb, n_rb - 1 - pos_in_rb)
+                    blend = 0.25 if dist_edge == 0 else (0.75 if dist_edge == 1 else 1.0)
+                else:
+                    blend = 1.0
+                target_r = r + blend * (RB_LANE_RADIUS_M - r)
+                pts[i] = (ccx + dx / r * target_r,
+                          ccy + dy / r * target_r)
         # Yaklaşma ön-koşusu: ilk bacak yönünde geriye uzat (araç halkaya varmadan
         # önce de izin üzerine projeksiyon alabilsin)
         ux, uy = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
@@ -880,10 +1192,19 @@ class MissionPlanningNode(Node):
                     self._turn_path is not None
                     and self._turn_arc_s_here >= max(0.0, self._turn_arc_s_exit - lead)
                 )
-                if abs(float(wp_state.bearing_error_deg)) <= align or arc_done:
+                aligned = abs(float(wp_state.bearing_error_deg)) <= align
+                post_done = (
+                    self._turn_path is not None
+                    and self._turn_arc_s_here >= (self._turn_arc_s_exit + TURN_ARC_POST_MAX_HOLD_M)
+                )
+                if (arc_done and aligned) or post_done or (self._turn_path is None and aligned):
+                    reason = (
+                        "yay+hiza tamamlandı" if (arc_done and aligned)
+                        else ("çıkış uzantısı sonu" if post_done else "yeni bacağa hizalandı")
+                    )
                     self.get_logger().info(
                         f"DÖNÜŞ bitti: wp[{idx}] {'SAĞ' if right else 'SOL'} "
-                        f"{'yay tamamlandı' if arc_done else 'yeni bacağa hizalandı'} "
+                        f"{reason} "
                         f"(b_err={wp_state.bearing_error_deg:+.0f}°, eşik={align:.0f}°)"
                     )
                     self._turn_active = False
@@ -901,7 +1222,7 @@ class MissionPlanningNode(Node):
         # şeride bırakılır.
         if (
             self._is_roundabout_pt(cur)
-            and float(wp_state.distance_to_wp_m) <= TURN_ENGAGE_DISTANCE_M
+            and float(wp_state.distance_to_wp_m) <= RB_ENGAGE_DISTANCE_M
         ):
             self._begin_roundabout(idx, wp_state)
             return
@@ -928,8 +1249,21 @@ class MissionPlanningNode(Node):
             # geçilince current olur -> ~6 m kala) steer bu mesafeye göre güçlendirilir
             # (bkz. _turn_arc_steering / _turn_late_gain). Halka arc'ı bunun dışında.
             self._turn_engage_dist = float(wp_state.distance_to_wp_m)
+            _arc_r = (
+                TURN_ARC_TUNNEL_EXIT_RADIUS_M
+                if self._is_tunnel_exit_corner(cur, prev, leg_in)
+                else TURN_ARC_RADIUS_M
+            )
+            _straight_exit = self._straight_exit_len_m(idx, leg_out)
             try:
-                self._build_turn_arc(cur, nxt, leg_in, turn_deg)
+                self._build_turn_arc(
+                    cur,
+                    nxt,
+                    leg_in,
+                    turn_deg,
+                    radius_m=_arc_r,
+                    straight_exit_m=_straight_exit,
+                )
             except Exception as e:
                 self._turn_path = None
                 self._turn_path_origin = None
@@ -939,7 +1273,7 @@ class MissionPlanningNode(Node):
                 _kind = "VİRAJ (şerit takibi, şerit düşerse yay yedeği)" if self._turn_suppress_priority else "DÖNÜŞ başlıyor"
                 self.get_logger().info(
                     f"{_kind}: wp[{idx}] '{cur.name}' açı={turn_deg:+.0f}° "
-                    f"mesafe={wp_state.distance_to_wp_m:.1f}m "
+                    f"mesafe={wp_state.distance_to_wp_m:.1f}m R={_arc_r:.1f}m "
                     f"kazanç={self._turn_late_gain():.2f}x "
                     f"yay={'ok (%d nokta)' % len(self._turn_path) if self._turn_path else 'yok'}"
                 )
@@ -1005,7 +1339,9 @@ class MissionPlanningNode(Node):
         self.get_logger().warn(f"OFF-ROUTE REPLAN: ok -> new_route_waypoints={len(new_plan.points)}")
         return self._manager.update(pos, now_s=time.monotonic())
 
-    def _apply_turn_permissions(self, steer: float, dist_to_wp_m: float) -> tuple[float, float]:
+    def _apply_turn_permissions(
+        self, steer: float, dist_to_wp_m: float, *, current_wp=None
+    ) -> tuple[float, float]:
         """
         Tabela bazlı dönüş kısıtlarını waypoint'e yaklaşırken steer/speed üzerinde uygula.
         Çıktı: (steer, speed_multiplier)
@@ -1014,6 +1350,25 @@ class MissionPlanningNode(Node):
             return steer, 1.0
         if dist_to_wp_m > TURN_RULE_APPLY_DISTANCE_M:
             return steer, 1.0
+
+        # Kısıt belirli bir kavşağa bağlandıysa, o kavşaktan uzaktaki başka bir
+        # kavşağın dönüşüne uygulanmasın.
+        restr_j = getattr(self, "_restr_junction", None)
+        if restr_j is not None and current_wp is not None:
+            jx, jy = self._ll_to_enu_m(
+                float(current_wp.lat), float(current_wp.lon), restr_j[0], restr_j[1]
+            )
+            if math.hypot(jx, jy) > TURN_RULE_APPLY_DISTANCE_M:
+                return steer, 1.0
+
+        # Döner kavşak halkası veya bu kısıtla zaten başarıyla replan edilmiş rotanın
+        # aktif dönüş yayı (TURN) kendi meşru dönüşünü eski kısıtla 0'a kilitlemesin.
+        if getattr(self, "_turn_active", False):
+            if getattr(self, "_turn_is_roundabout", False):
+                return steer, 1.0
+            cur_sig = self._restr_sig()
+            if cur_sig is not None and cur_sig == getattr(self, "_replanned_restr_sig", None):
+                return steer, 1.0
 
         forced = self._turn_perm.get("forced_direction")
         left_ok = bool(self._turn_perm.get("left", True))
@@ -1107,13 +1462,32 @@ class MissionPlanningNode(Node):
         _restr_sig = self._restr_sig()
         if _restr_sig is None:
             self._replanned_restr_sig = None
+            self._replanned_restr_node = None
+
+        _cur_graph_node = (
+            int(nearest_node_id(self._route_graph, lat=pos.lat, lon=pos.lon))
+            if self._route_graph is not None
+            else None
+        )
+        _target_restr_node = (
+            int(nearest_node_id(self._route_graph, lat=self._restr_junction[0], lon=self._restr_junction[1]))
+            if (self._route_graph is not None and self._restr_junction is not None)
+            else _cur_graph_node
+        )
+        _restr_already_replanned = (
+            _restr_sig == self._replanned_restr_sig
+            and _target_restr_node == self._replanned_restr_node
+        )
+        # Durak levhasına varılıp cebe giriş başlamadan önceki kısa pencerede (~1.5 m)
+        # MissionManager'ı yenilemek durak_active'i sıfırlayıp durağı atlatır; cebe giriş
+        # başladıktan sonra (durak_phase != "idle") replan arka planda güvenle çalışır.
+        _durak_pre_entry = bool(mission_dec.durak_active) and self._durak_phase == "idle"
 
         # Replanning:
         # - road_blocked: edge blocking
-        # - turn_permissions: temporary blocked outgoing edges at current node (approaching waypoint)
-        # - Aynı tabela için rota BİR KEZ kurulduysa (imza == kilit) tekrar replan YOK:
-        #   araç ilerledikçe her seferinde yeni (kısalmış) rota kurulup route_unstable ile
-        #   dönüşü öldürüyordu. Sadece kısıt değişince (yeni tabela) yeniden planla.
+        # - turn_permissions: temporary blocked outgoing edges at bound junction (or current node)
+        # - Aynı tabela+kavşak düğümü için rota BİR KEZ kurulduysa tekrar replan YOK (rota kilitli);
+        #   ancak araç farklı bir kavşağa bağlandığında (_target_restr_node değiştiyse) replan açılır.
         do_replan = (
             self._route_graph is not None
             and self._base_plan is not None
@@ -1123,8 +1497,12 @@ class MissionPlanningNode(Node):
                 or self._entry_blocked
                 or (
                     _restr_sig is not None
-                    and _restr_sig != self._replanned_restr_sig
-                    and float(wp_state.distance_to_wp_m) <= TURN_RULE_APPLY_DISTANCE_M
+                    and not _restr_already_replanned
+                    and not _durak_pre_entry
+                    and (
+                        float(wp_state.distance_to_wp_m) <= TURN_RULE_APPLY_DISTANCE_M
+                        or self._restr_junction is not None
+                    )
                 )
             )
             # Rota bulunamadıysa her GPS karesinde yeniden denemeyelim (replan fırtınası);
@@ -1142,11 +1520,28 @@ class MissionPlanningNode(Node):
                     if cur_node != nxt_node:
                         self._blocked_edges.add((cur_node, nxt_node))
 
-                turn_blocks = self._turn_blocked_edges(cur_node=cur_node, heading_deg=float(self._heading_deg))
+                # Kısıt belirli bir kavşağa bağlandıysa (örn. durak_2 önündeki kavşak 47),
+                # o kavşağın çıkışlarını değerlendir (karşı şerit/ara düğüm cur_node'u değil).
+                block_node = int(_target_restr_node) if _target_restr_node is not None else cur_node
+                turn_blocks = self._turn_blocked_edges(cur_node=block_node, heading_deg=float(self._heading_deg))
                 # Kısıt yoksa replan boş iş: turn_perm artık sürekli yayınlandığından
                 # (izin verici olsa bile) bu dal aksi hâlde her waypoint yaklaşmasında
                 # 0.8 s'de bir aynı rotayı yeniden üretip manager'ı sıfırlar.
                 if not turn_blocks and not self._road_blocked and not self._entry_blocked:
+                    raise RuntimeError("replan debounce")
+                # Mevcut kalan rota bloke edilen kenarların HİÇBİRİNİ kullanmıyorsa
+                # (örn. sola-dönülmez kavşağında rota zaten düz gidiyorsa) manager'ı sıfırlayıp
+                # dönüşü bastırmaya gerek yok — rotayı bu kavşak için kilitle ve devam et.
+                if (
+                    not self._road_blocked
+                    and not self._entry_blocked
+                    and not self._remaining_plan_uses_any_edge(
+                        int(wp_state.wp_index), turn_blocks, cur_node=cur_node
+                    )
+                ):
+                    if _restr_sig is not None:
+                        self._replanned_restr_sig = _restr_sig
+                        self._replanned_restr_node = int(block_node)
                     raise RuntimeError("replan debounce")
                 sig = json.dumps(
                     {
@@ -1154,7 +1549,7 @@ class MissionPlanningNode(Node):
                         "turn_perm": self._turn_perm,
                         "turn_blocks_n": len(turn_blocks),
                         "mission_idx": int(self._mission_idx),
-                        "cur_node": int(cur_node),
+                        "cur_node": int(block_node),
                     },
                     sort_keys=True,
                     ensure_ascii=False,
@@ -1210,6 +1605,7 @@ class MissionPlanningNode(Node):
                     # tekrar planlanır.
                     if _restr_sig is not None:
                         self._replanned_restr_sig = _restr_sig
+                        self._replanned_restr_node = int(block_node)
                     self._reset_route_tracking()
                     wp_state, mission_dec = self._manager.update(pos, now_s=time.monotonic())
                     # Rota oturdu: dönüşler tekrar açılabilir.
@@ -1258,7 +1654,9 @@ class MissionPlanningNode(Node):
         base_speed = float(wp_state.speed_limit_ratio) * float(mission_dec.speed_cap_ratio)
         _dist = float(wp_state.distance_to_wp_m)
         self._last_turn_dist_m = _dist
-        steer, turn_speed_mul = self._apply_turn_permissions(steer, _dist)
+        steer, turn_speed_mul = self._apply_turn_permissions(
+            steer, _dist, current_wp=wp_state.current_wp
+        )
 
         # Durum logu: konum/yön ve direksiyonun katman katman izi
         # (steer + = SAĞ; kaynak wp/yay/halka -> tabela kısıtı -> yayınlanan değer).
@@ -1317,6 +1715,20 @@ class MissionPlanningNode(Node):
                     self._maneuver_active = False
                     self._durak_engaged = False
                     self._durak_min_wp_d = float("inf")
+                    wp_state, mission_dec = self._skip_passed_waypoints_after_durak(pos)
+                    self._track_restriction_junction(pos, wp_state)
+                    self._update_turn_state(wp_state)
+                    steer = float(wp_state.steering_ref)
+                    if self._turn_active:
+                        _arc_steer = self._turn_arc_steering(pos)
+                        if _arc_steer is not None:
+                            steer = float(_arc_steer)
+                    steer, _mul = self._apply_turn_permissions(
+                        steer, float(wp_state.distance_to_wp_m), current_wp=wp_state.current_wp
+                    )
+                    speed = self._apply_gps_timeout(
+                        float(wp_state.speed_limit_ratio) * float(mission_dec.speed_cap_ratio) * float(_mul)
+                    )
                 else:
                     steer = float(d_steer)
                     speed = float(d_speed)
@@ -1326,6 +1738,17 @@ class MissionPlanningNode(Node):
             self._maneuver_active = False
             self._durak_engaged = False
             self._durak_min_wp_d = float("inf")
+
+        # Tünel hız tavanı (haritadan; tabela görüş alanından çıkınca kalkmaz).
+        in_zone = bool(self._tunnel_segs) and in_tunnel_speed_zone(
+            _x, _y, self._heading_deg, self._tunnel_segs)
+        if in_zone != self._in_tunnel_zone:
+            self._in_tunnel_zone = in_zone
+            self.get_logger().info(
+                f"TÜNEL HIZ TAVANI {'AÇIK' if in_zone else 'KAPALI'} "
+                f"(x={_x:+.1f} y={_y:+.1f} yön={self._heading_deg:+.0f}°)")
+        if in_zone:
+            speed = min(speed, TUNNEL_SPEED_CAP_RATIO)
 
         self._last_steering = steer
         self._last_speed = speed
@@ -1364,6 +1787,41 @@ class MissionPlanningNode(Node):
             return
         self._publish(self._last_steering, self._last_speed, self._last_task,
                       self._last_arrived, self._last_park_mode, self._last_park_remaining)
+
+    def _skip_passed_waypoints_after_durak(self, pos: GpsPosition):
+        """
+        Durak cebi manevrası (~10-12 m) tamamlandığında araç, durak sonrasındaki
+        yakın ara rota waypoint'lerini (örn. durak_2 sonrası nid=46/47) çoktan
+        geçmiş olabilir. WaypointManager'ın pass_by yarıçapını (6 m) aşan bu
+        geride kalmış ara noktalar atlanmazsa araç arkadaki wp'ye kilitlenip
+        off-route replan'e düşer. Görev noktaları (STOP/PICKUP/DROPOFF/PARK/
+        PARK_ENTRY) asla atlanmaz.
+        """
+        protected_tasks = {"stop", "pickup", "dropoff", "park", "park_entry"}
+        wp_state, mission_dec = self._manager.update(pos, now_s=time.monotonic())
+        skipped = 0
+        for _ in range(4):
+            cur = wp_state.current_wp
+            if cur is None or wp_state.mission_complete:
+                break
+            if str(cur.task).lower() in protected_tasks:
+                break
+            dist = float(wp_state.distance_to_wp_m)
+            b_err = abs(float(wp_state.bearing_error_deg))
+            if dist <= DURAK_POST_SKIP_MAX_M and b_err >= DURAK_POST_SKIP_BEHIND_DEG:
+                self.get_logger().info(
+                    f"DURAK çıkışı: geride kalan ara wp[{wp_state.wp_index}] '{cur.name}' "
+                    f"atlandı (d={dist:.1f}m, b_err={wp_state.bearing_error_deg:+.0f}°)"
+                )
+                self._manager.wp.advance()
+                skipped += 1
+                wp_state, mission_dec = self._manager.update(pos, now_s=time.monotonic())
+            else:
+                break
+        if skipped > 0:
+            self._min_dist_wp_idx = -1
+            self._min_dist_to_wp = float("inf")
+        return wp_state, mission_dec
 
     def _durak_step(self) -> tuple[float, float, bool]:
         """Durak cebi manevrası. (steer_oranı[+=SAĞ], hız_oranı, tamamlandı) döner.
@@ -1429,6 +1887,8 @@ class MissionPlanningNode(Node):
         # yay sadece şerit düşünce PLAN steering_ref'i olarak devrede.
         self._pub_turn_active.publish(
             Bool(data=bool(self._turn_active and not self._turn_suppress_priority)))
+        self._pub_roundabout_active.publish(
+            Bool(data=bool(self._turn_active and self._turn_is_roundabout)))
         self._pub_maneuver.publish(Bool(data=bool(self._maneuver_active)))
 
 

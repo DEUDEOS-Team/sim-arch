@@ -16,6 +16,7 @@ ile yalnızca tabela tespitleri de aday listesine dönüştürülebilir.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -28,27 +29,40 @@ CAMERA_HEIGHT_M = 0.948
 CAMERA_FOCAL_PX = 917.4
 PRINCIPAL_POINT_Y_PX = 360.0   # 720 / 2
 IMAGE_WIDTH_PX = 1280
+# Park tabelası panel yüksekliği (park_yeri/model.sdf: 0.80 x 0.80 m, direk üstünde
+# z=1.8..2.6 m -> kamera ufkunun üstünde olduğu için y2-360<=0 hep None veriyordu).
+SIGN_PANEL_HEIGHT_M = 0.80
+SIGN_MIN_BBOX_H_PX = 12.0
+# Kamera ön tampondan 1.2724 m geride (URDF cam_sensor x=-1.2724). Pinhole mesafe
+# kameradan ölçülür; LiDAR direğiyle aynı çerçevede (ön tampondan) olması için düşülür.
+CAMERA_BUMPER_OFFSET_M = 1.27
+# Tabela yakında üst kenardan kırpılınca (y1 <= 8 px) bbox_h küçülür ve pinhole
+# mesafeyi sahte şekilde büyütür; kare (0.80x0.80 m) tabelada kırpılmayan genişlik kullanılır.
+SIGN_CLIP_TOP_PX = 8.0
 
 MIN_CONFIDENCE = 0.40
-APPROACH_TRIGGER_M = 8.0
-ALIGN_TRIGGER_M = 3.0
-# Manevranın "park edildi" sayıldığı tabelaya mesafe. 1.5 m iken araç cebe girip
-# levhanın dibine kadar sokuluyordu; 2.5 m'de erken durup cebin içinde makul bir
-# yerde kalıyor (ALIGN_TRIGGER 3.0 m'nin hemen altında).
+APPROACH_TRIGGER_M = 22.0
+ALIGN_TRIGGER_M = 5.0
+# Manevranın "park edildi" sayıldığı tabelaya mesafe (ön tampondan). 2.5 m'de
+# araç gövdesi (2.6 m) cebin içinde kalır ve tabelaya çarpmaz.
 MANEUVER_TRIGGER_M = 2.5
 
-LATERAL_OK_M = 0.30
+LATERAL_OK_M = 0.35
 LATERAL_GAIN = 1.50
+# Bakış açısı tabanlı direksiyon: alpha = atan2(-lat, dist) = atan2(du, fx) —
+# mesafe gürültüsünden bağımsız, 15 m'de tam kilide vurup tabelayı görüşten çıkarmaz.
+PARK_ANGLE_GAIN = 1.80
+PARK_MAX_STEER = 0.65
 
 SPEED_APPROACH = 0.40
-SPEED_ALIGN = 0.20
-SPEED_MANEUVER = 0.15
+SPEED_ALIGN = 0.25
+SPEED_MANEUVER = 0.18
 SPEED_SEARCH = 0.20
 
 SEARCH_STEER_AMPL = 0.20
 SEARCH_TOGGLE_FRAMES = 25
 
-PARK_CONFIRM_FRAMES = 20
+PARK_CONFIRM_FRAMES = 15
 
 # Hedef kilidi: seçilen slot tabelası kareler arası bbox merkez yakınlığıyla takip
 # edilir; kilit varken daha "iyi" görünen başka tabelaya atlanmaz (cep sırasında
@@ -102,6 +116,7 @@ class ParkingLogic:
         self._search_frames: int = 0
         self._lock_center: Optional[tuple[float, float]] = None
         self._lock_miss: int = 0
+        self._last_dist: Optional[float] = None
 
     @staticmethod
     def _bbox_center(d: ParkingDetection) -> tuple[float, float]:
@@ -155,6 +170,8 @@ class ParkingLogic:
 
         spot = self._select_spot(eligible)
         dist = self._estimate_distance(spot)
+        if dist is not None:
+            self._last_dist = dist
         lateral = self._estimate_lateral(spot, dist) if dist is not None else None
 
         return self._transition(dist, lateral)
@@ -178,6 +195,15 @@ class ParkingLogic:
         if self._phase == ParkPhase.WAITING:
             if dist is not None and dist <= APPROACH_TRIGGER_M:
                 self._phase = ParkPhase.APPROACHING
+            else:
+                return ParkState(
+                    phase=ParkPhase.WAITING,
+                    steering=self._lateral_steering(lateral, dist),
+                    speed_ratio=SPEED_APPROACH,
+                    distance_m=dist,
+                    lateral_m=lateral,
+                    reason=f"park yeri uzakta ({dist:.1f}m > {APPROACH_TRIGGER_M:.0f}m): yaklaşılıyor",
+                )
 
         if self._phase == ParkPhase.APPROACHING:
             if dist is not None and dist <= ALIGN_TRIGGER_M:
@@ -185,7 +211,7 @@ class ParkingLogic:
             else:
                 return ParkState(
                     phase=self._phase,
-                    steering=self._lateral_steering(lateral),
+                    steering=self._lateral_steering(lateral, dist),
                     speed_ratio=SPEED_APPROACH,
                     distance_m=dist,
                     lateral_m=lateral,
@@ -193,12 +219,14 @@ class ParkingLogic:
                 )
 
         if self._phase == ParkPhase.ALIGNING:
-            if lateral is not None and abs(lateral) < LATERAL_OK_M:
+            if dist is not None and dist <= MANEUVER_TRIGGER_M:
+                self._phase = ParkPhase.MANEUVERING
+            elif lateral is not None and abs(lateral) < LATERAL_OK_M:
                 self._phase = ParkPhase.MANEUVERING
             else:
                 return ParkState(
                     phase=self._phase,
-                    steering=self._lateral_steering(lateral),
+                    steering=self._lateral_steering(lateral, dist),
                     speed_ratio=SPEED_ALIGN,
                     distance_m=dist,
                     lateral_m=lateral,
@@ -225,12 +253,12 @@ class ParkingLogic:
             self._park_confirm = 0
             return ParkState(
                 phase=ParkPhase.MANEUVERING,
-                steering=self._lateral_steering(lateral),
+                steering=self._lateral_steering(lateral, dist),
                 speed_ratio=SPEED_MANEUVER,
-                reverse=True,
+                reverse=False,
                 distance_m=dist,
                 lateral_m=lateral,
-                reason="dik park: geri git",
+                reason=f"dik park: cebe giriyor (d={dist:.1f}m)" if dist is not None else "dik park: cebe giriyor",
             )
 
         self._park_confirm += 1
@@ -254,20 +282,36 @@ class ParkingLogic:
             reason=f"park yerine konumlanıyor ({self._park_confirm}/{PARK_CONFIRM_FRAMES})",
         )
 
-    def _lateral_steering(self, lateral: Optional[float]) -> float:
+    def _lateral_steering(self, lateral: Optional[float], dist: Optional[float] = None) -> float:
         if lateral is None:
             return 0.0
-        return max(-1.0, min(1.0, -lateral * LATERAL_GAIN))
+        if dist is not None and dist > 0.0:
+            alpha = math.atan2(-lateral, max(1.0, float(dist)))
+            return max(-PARK_MAX_STEER, min(PARK_MAX_STEER, alpha * PARK_ANGLE_GAIN))
+        return max(-PARK_MAX_STEER, min(PARK_MAX_STEER, -lateral * LATERAL_GAIN))
 
     def _estimate_distance(self, det: ParkingDetection) -> Optional[float]:
-        # Stereo/lidar mesafesi güvenilirdir; bbox tabanlı kestirim yalnızca yedek.
+        # Stereo/lidar mesafesi güvenilirdir (zaten ön tampondan); pinhole kestirim yedek.
         if det.estimated_distance_m is not None and 0.0 < float(det.estimated_distance_m) <= 50.0:
             return float(det.estimated_distance_m)
-        y2 = det.bbox_px[3]
-        dy = y2 - PRINCIPAL_POINT_Y_PX
+        x1, y1, x2, y2 = det.bbox_px
+        bbox_h = float(y2) - float(y1)
+        bbox_w = float(x2) - float(x1)
+        # Kare (0.80x0.80 m) panel üst kenardan kırpıldığında (y1 <= 8 px) bbox_h
+        # yapay olarak küçülür ve mesafeyi büyütür — o durumda kırpılmayan bbox_w kullan.
+        if float(y1) <= SIGN_CLIP_TOP_PX and bbox_w >= SIGN_MIN_BBOX_H_PX:
+            span_px = bbox_w
+        else:
+            span_px = max(bbox_h, bbox_w)
+        if span_px >= SIGN_MIN_BBOX_H_PX:
+            d_cam = SIGN_PANEL_HEIGHT_M * CAMERA_FOCAL_PX / span_px
+            d_bumper = max(0.2, d_cam - CAMERA_BUMPER_OFFSET_M)
+            if 0.2 <= d_bumper <= 50.0:
+                return d_bumper
+        dy = float(y2) - PRINCIPAL_POINT_Y_PX
         if dy <= 0:
             return None
-        return CAMERA_HEIGHT_M * CAMERA_FOCAL_PX / dy
+        return max(0.2, CAMERA_HEIGHT_M * CAMERA_FOCAL_PX / dy - CAMERA_BUMPER_OFFSET_M)
 
     def _estimate_lateral(self, det: ParkingDetection, distance: float) -> float:
         x1, _, x2, _ = det.bbox_px
@@ -278,6 +322,32 @@ class ParkingLogic:
     def _no_eligible_spot(self, valid: list[ParkingDetection]) -> ParkState:
         if self._phase == ParkPhase.PARKED:
             return ParkState(phase=ParkPhase.PARKED, complete=True, reason="park tamamlandı")
+        # Manevra/durma aşamasında tabelanın dibine girilince (<= MANEUVER_TRIGGER_M + 0.6 m)
+        # tabela kamera üst kenarından çıkabilir: ileri arama yapıp tabelaya ÇARPMA, durup onayla.
+        if (
+            self._phase in (ParkPhase.ALIGNING, ParkPhase.MANEUVERING)
+            and self._last_dist is not None
+            and self._last_dist <= MANEUVER_TRIGGER_M + 0.6
+        ):
+            self._phase = ParkPhase.MANEUVERING
+            self._park_confirm += 1
+            if self._park_confirm >= PARK_CONFIRM_FRAMES:
+                self._phase = ParkPhase.PARKED
+                return ParkState(
+                    phase=ParkPhase.PARKED,
+                    steering=0.0,
+                    speed_ratio=0.0,
+                    distance_m=self._last_dist,
+                    complete=True,
+                    reason="dik park tamamlandı (yakın duruş)",
+                )
+            return ParkState(
+                phase=ParkPhase.MANEUVERING,
+                steering=0.0,
+                speed_ratio=0.0,
+                distance_m=self._last_dist,
+                reason=f"yakın duruş onaylanıyor ({self._park_confirm}/{PARK_CONFIRM_FRAMES})",
+            )
         self._search_frames += 1
         if not valid:
             steer = SEARCH_STEER_AMPL if (self._search_frames // SEARCH_TOGGLE_FRAMES) % 2 == 0 else -SEARCH_STEER_AMPL
@@ -320,4 +390,5 @@ class ParkingLogic:
         self._search_frames = 0
         self._lock_center = None
         self._lock_miss = 0
+        self._last_dist = None
 

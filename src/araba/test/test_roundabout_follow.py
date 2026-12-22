@@ -119,8 +119,11 @@ for _p in n._turn_path:
     if 4.0 < _r < 12.0:                      # halka civarındaki iz noktaları
         _ring_r.append(_r)
 _on_lane = [r for r in _ring_r if abs(r - _mpn.RB_LANE_RADIUS_M) < 0.3]
-check(f"halka izi {_mpn.RB_LANE_RADIUS_M} m'ye kaydırıldı "
-      f"({len(_on_lane)}/{len(_ring_r)} nokta)", len(_on_lane) >= run_len - 1)
+check(f"halka gövdesi {_mpn.RB_LANE_RADIUS_M} m'ye kaydırıldı "
+      f"({len(_on_lane)}/{len(_ring_r)} nokta)", len(_on_lane) >= run_len - 4)
+# İlk/son halka düğümleri giriş/çıkış bacağına yumuşak rampa yapmalı (6.9..7.5 m)
+_ramped = [r for r in _ring_r if 6.9 < r < 7.6]
+check(f"giriş/çıkış düğümleri kademeli rampalı ({len(_ramped)} düğüm)", len(_ramped) >= 2)
 _ISLAND_R, _CAR_HALF = 5.3, 0.80
 check(f"iç tekerlek ADAYA basmıyor (açıklık {_mpn.RB_LANE_RADIUS_M - _CAR_HALF - _ISLAND_R:.2f} m)",
       _mpn.RB_LANE_RADIUS_M - _CAR_HALF - _ISLAND_R > 1.0)
@@ -178,6 +181,34 @@ wp_out = types.SimpleNamespace(
     next_wp=None, bearing_error_deg=0.0, bearing_to_wp_deg=0.0)
 n._update_turn_state(wp_out)
 check("çıkış wp geçilince bırakıldı", n._turn_active is False)
+
+# Kapalı-döngü S-yılan regresyon testi: 16:41 giriş pozu (-9.94, +1.11, 76°) + 0.3s gecikme
+n._update_turn_state(wp_state)  # yeniden gir
+_px, _py, _hdg = -9.94, 1.11, 76.0
+_v, _dt = 1.95, 0.10
+_q = [0.0, 0.0, 0.0]
+_entry_steers = []
+_min_ring_r = 99.0
+for _ in range(400):
+    _la, _lo = _enu_to_ll(_px, _py, lat0, lon0)
+    _cs = n._turn_arc_steering(GpsPosition(lat=_la, lon=_lo, heading_deg=_hdg))
+    if _cs is None or n._turn_arc_s_here >= n._turn_arc_s_exit:
+        break
+    _q.append(_cs)
+    _st = _q.pop(0)
+    if _px < -1.0:
+        _entry_steers.append(_cs)
+    _px += _v * math.sin(math.radians(_hdg)) * _dt
+    _py += _v * math.cos(math.radians(_hdg)) * _dt
+    _hdg = (_hdg + math.degrees((_v / mpn.WHEELBASE_M) * math.tan(_st * mpn.MAX_STEER_RAD) * _dt)) % 360.0
+    if 15.0 < n._turn_arc_s_here < n._turn_arc_s_exit - 4.0:
+        _min_ring_r = min(_min_ring_r, math.hypot(_px - _ccx, _py - _ccy))
+
+_min_es = min(_entry_steers) if _entry_steers else 0.0
+_exit_err_deg = abs(mpn._angle_diff_deg(_hdg, 0.0))
+check(f"girişte sert ters-kırış (S-yılan) yok (min_steer={_min_es:+.2f} > -0.25)", _min_es > -0.25)
+check(f"halka adasına güvenli mesafe (min_r={_min_ring_r:.2f} m > 6.8 m)", _min_ring_r > 6.8)
+check(f"çıkış yönü kuzeye hizalı (sapma={_exit_err_deg:.1f}° < 8°)", _exit_err_deg < 8.0)
 
 print(f"\n{ok} PASS / {fail} FAIL")
 sys.exit(1 if fail else 0)
