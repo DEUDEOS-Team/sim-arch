@@ -224,6 +224,7 @@ ros2 launch araba gazebo.launch.py \
 | `headless` | `false` | `true` ise Gazebo `-s` (sadece sunucu) modunda açılır |
 | `manuel` | `false` | `true` ise `autonomous_control_node` + `vehicle_controller_node` yerine `keyboard_teleop` başlar |
 | `show_window` | `true` | `lane_test_node` OpenCV şerit önizleme penceresini açar/kapatır |
+| `rviz` | `true` | `false` ise RViz2 başlatılmaz (GPU/FPS rahatlatır; başlatıldığında WSLg için 4.5 s gecikmeli açılır) |
 | `localization` | `final_odom` | `final_odom` (GPS+IMU+odom füzyonu, simde çalışan) veya `ekf` (`robot_localization` + KISS-ICP) |
 | `world` | `benim_dunyam.sdf` | `worlds/` altındaki SDF dünya dosyası (`benim_dunyam.sdf` veya `saha_dunyasi.sdf`) |
 | `mission_file` | `missions/teknofest_gorev.geojson` | Görev noktaları GeoJSON yolu |
@@ -327,7 +328,7 @@ simulation_architecture/
   - `map.geojson`: Gerçek sahadan QGIS ile çizilmiş ham yol ağı.
   - `map_islenmis.geojson`: `prepare_saha_geojson.py` ile köşe birleştirme, tek yön ve tünel etiketlemesi yapılmış saha yol ağı.
   - `saha_deneme_gorev.geojson`: Gerçek saha haritası için deneme görev noktaları.
-  - `rota_onizleme.png`, `rota_onizleme_node10.png`, `saha_onizleme.png`: Önizleme araçlarıyla üretilmiş rota görselleri.
+  - `rota_onizleme.png`, `rota_onizleme_node10.png`, `rota_onizleme_sola_donulmez.png`, `saha_onizleme.png`: Önizleme araçlarıyla üretilmiş rota görselleri.
 - **`src/araba/models/`**: 28 adet Gazebo modeli — tüm TEKNOFEST trafik levhaları (`dur`, `durak`, `girilmez`, `doner_kavsak`, `park_yeri`, `park_yapilmaz`, `tunel`, `yaya_gecidi`, mecburi/yasak yön levhaları vb.), `traffic_cone`, `red_barrier`, `white_barrier`, `walking_actor`, `trafik_isik` ve C++ eklentili **`traffic_light`** (`TrafficLightPlugin.cc`, `CMakeLists.txt`, `build_and_install.sh`, `controller.sh` — harici yeşil/sarı/kırmızı döngü kontrolcüsü).
 
 ---
@@ -386,6 +387,7 @@ Bu modüller ROS bağımsızdır (`rclpy` kullanmaz) ve hem simülasyonda hem bi
   - `slalom_logic.py`: Koni parkuru için S-weave slalom durum makinesi (`gazebo.launch.py`'de varsayılan `enable_slalom=False`).
   - `parking_logic.py`: 4 fazlı (yaklaşma → hizalanma → manevra → park edildi) dik/paralel park durum makinesi.
   - `lane_violation.py`: 10 saniyelik dilimlerde şerit ihlali sayacı (`LaneViolationTracker`).
+  - `side_clearance.py`: LiDAR yan boşluk ölçümü (`side_clearance`, `SideClearanceFilter`) ve gövdeye yakın yapılara (tünel duvarı vb.) doğru direksiyon kısıtı (`limit_steer_for_clearance`).
   - `decision_arbiter.py`: Tüm modüllerin aday kararlarını öncelik sırasına göre tek bir `FinalDecision` çıktısında birleştirir.
 - **`algorithms/README.md`**: Algoritma modüllerinin mimari özet dokümanı.
 
@@ -416,15 +418,17 @@ Bu modüller ROS bağımsızdır (`rclpy` kullanmaz) ve hem simülasyonda hem bi
 | `render_route_preview.py` | `map.jpeg` üzerine yol grafını, tek/çift yön oklarını, tüneli ve `route_planner` rotasını çizip `missions/rota_onizleme.png` üretir. |
 | `render_saha_preview.py` | Gerçek saha yol ağını uydu görüntüsü üzerine çizer (`missions/saha_onizleme.png`) ve `missions/saha_deneme_gorev.geojson` üretir. |
 | `sim_report_recorder.py` | Simülasyon koşusu sırasında Gazebo ground-truth + ROS topic'lerini dinleyip verilen klasöre `lokalizasyon.csv`, `kontrol.csv`, `planlama.csv`, `kararlar.jsonl` ve `olaylar.log` kaydeder (`python3 src/araba/tools/sim_report_recorder.py rapor/kosu1`). |
+| `tam_tur.sh` | Tek komutla kayıtlı tam tur başlatır: `sim_report_recorder.py` + `gazebo.launch.py` (`rviz:=false`) çalıştırır ve Ctrl-C ile temiz kapatır (`bash src/araba/tools/tam_tur.sh rapor/tam_tur_1`). |
 
 ---
 
 ### 4.10. Birim ve Regresyon Testleri (`src/araba/test/`)
 
-Algoritma ve düğüm mantığını simülasyon açmadan doğrulamak için 13 adet test scripti bulunur:
+Algoritma ve düğüm mantığını simülasyon açmadan doğrulamak için 17 adet test scripti ve 1 hızlı 2B kavşak simülatörü bulunur:
 
 | Test Dosyası | Doğruladığı Davranış |
 |---|---|
+| `sim_kavsak_hizli.py` | Gazebo açmadan (< 1 s) gerçek `MissionPlanningNode` koduyla kavşak, döner kavşak ve tünel dönüşlerini simüle eden 2B doğrulama aracı |
 | `test_avoid_bias.py` | `avoidance_node` direksiyon düzeltme kuralları |
 | `test_column_gate.py` | Kolon testi ve koni çarpma regresyon korumaları |
 | `test_durak_maneuver.py` | Yön-tabanlı durak cebi S-manevrası |
@@ -433,9 +437,13 @@ Algoritma ve düğüm mantığını simülasyon açmadan doğrulamak için 13 ad
 | `test_light_commit.py` | Kırmızı ışık commit bandı ve kilit mekanizması |
 | `test_majority_filter.py` | `avoidance_node` çoğunluk filtresi (titreyen tabela eleme) |
 | `test_obstacle_unknown_avoid.py` | `unknown` LiDAR kümesinin statik kaçınmaya girmesi ve acil fren kilitlenmemesi |
+| `test_parking_maneuver.py` | Park levhası LiDAR/bbox mesafe kestirimi, açı düzeltmesi, giriş hız tavanı ve park sonu duruşu |
 | `test_pole_distance.py` | LiDAR direk adayı çıkarımı ve kamera trafik ışığı bbox eşleştirmesi |
+| `test_replan_no_route.py` | Sahte `no_route` replan koruması ve durak ön-penceresinde `durak_2` atlama engeli |
 | `test_roundabout_follow.py` | Döner kavşak halka takip ve alternatif rota seçimi |
 | `test_route_unstable.py` | Rota yeniden hesaplanırken dönüş tetiklemesinin bastırılması |
+| `test_side_clearance.py` | LiDAR yan boşluk ölçümü, öz-yansıma/tek-kare gürültü eleme ve yan koruma direksiyon kısıtı |
+| `test_tunnel_speed_zone.py` | Harita tabanlı tünel hız tavanı bölgesi ve tünel çıkışı dönüş yayı |
 | `test_turn_late_gain.py` | Geç tetiklenen kavşak dönüşlerinde yakınlık bazlı direksiyon kazancı |
 | `test_uturn_penalty.py` | Sola-dönülmez / bloklu kenarda U dönüşü cezası |
 
