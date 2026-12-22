@@ -75,15 +75,10 @@ def _make_ekf_nodes(context):
 def generate_launch_description():
     pkg_share = get_package_share_directory('araba')
     # Gazebo model/kaynak yolları paket dizininden türetilir (kullanıcı adından bağımsız).
-    # pkg_share = <ws>/install/araba/share/araba -> dört üst dizin = workspace kökü
-    ws_root = os.path.abspath(os.path.join(pkg_share, '..', '..', '..', '..'))
     gz_resource_paths = [
         os.path.dirname(pkg_share),
         os.path.join(pkg_share, 'models'),
     ]
-    legacy_models = os.path.join(ws_root, 'otonom_projem', 'models')
-    if os.path.isdir(legacy_models):
-        gz_resource_paths.append(legacy_models)
     existing_gz_path = os.environ.get('GZ_SIM_RESOURCE_PATH', '')
     if existing_gz_path:
         gz_resource_paths.append(existing_gz_path)

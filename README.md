@@ -142,7 +142,7 @@ pip install --break-system-packages \
 > python3 -c "import onnxruntime as ort; print(ort.get_available_providers())"
 > ```
 
-- **YOLO / Model dönüştürme (isteğe bağlı):** Yalnızca `lane_yolo_node.py` (`lane_yolo.launch.py`) ve `scripts/onnx/convert_to_onnx.py` için gerekir (CUDA 12 uyumlu PyTorch ile kullanılmalıdır; `cu13` torch, `onnxruntime-gpu`'nun `cu12` cuDNN sürümüyle çakışır):
+- **YOLO / Model dönüştürme (isteğe bağlı):** Yalnızca `lane_yolo_node.py` (`lane_yolo.launch.py`) ve `onnx/convert_to_onnx.py` için gerekir (CUDA 12 uyumlu PyTorch ile kullanılmalıdır; `cu13` torch, `onnxruntime-gpu`'nun `cu12` cuDNN sürümüyle çakışır):
   ```bash
   pip install --break-system-packages ultralytics
   ```
@@ -237,7 +237,7 @@ ros2 launch araba gazebo.launch.py \
 | `display.launch.py` | Sadece URDF modelini `joint_state_publisher_gui` + `rviz2` ile incelemek için: `ros2 launch araba display.launch.py` |
 | `lane_test.launch.py` | İzole şerit segmentasyon testi (`lane_seg.onnx` + `lane_test_node.py` + `autonomous_control_node.py`, ağır algı düğümleri yok) |
 | `lane_yolo.launch.py` | Alternatif şerit testi (`2206_2model.onnx` + `ultralytics` tabanlı `lane_yolo_node.py`). `device:=cpu` veya `device:=0` destekler |
-| `data_collect.launch.py` | Model çalıştırmadan ham `/camera/image` veri toplama ortamı (Gazebo + WASD teleop). İkinci terminalde `python3 src/araba/scripts/dataset_recorder.py` çalıştırılır |
+| `data_collect.launch.py` | Model çalıştırmadan ham `/camera/image` veri toplama ortamı (Gazebo + WASD teleop). İkinci terminalde `python3 src/araba/tools/dataset_recorder.py` çalıştırılır |
 | `lidarfilters.launch.py` | Statik TF (`base_link -> odom_lidar`) + `pcl_ros` Voxel Grid filtresi (`leaf_size=0.2`) + `kiss_icp_node` (`/kiss/odometry`). `localization:=ekf` tarafından dahil edilir |
 | `pcl_localization.launch.py` | `pcl_localization_ros2` ile PCD haritası (`maps/benim_dunyam.pcd` veya `map_file:=...`) üzerinde NDT eşleştirme tabanlı global lokalizasyon |
 
@@ -247,20 +247,43 @@ ros2 launch araba gazebo.launch.py \
 
 ### 4.1. Kök Dizin ve Yardımcı Klasörler
 
+```text
+simulation_architecture/
+├── archive/                  # Kullanılmayan eski dosyalar
+├── patches/                  # Submodule yamaları
+└── src/
+    ├── araba/                # Ana ROS 2 paketi
+    │   ├── launch/           # Launch dosyaları
+    │   ├── config/           # EKF, RViz, eklem ayarları
+    │   ├── nodes/            # ROS 2 düğümleri
+    │   │   ├── perception/   #   kamera, şerit, LiDAR, algı hattı
+    │   │   ├── localization/ #   final_odom
+    │   │   ├── planning/     #   görev planlama, engelden kaçınma
+    │   │   └── control/      #   şerit takibi, araç/hız kontrolü, teleop
+    │   ├── algorithms/       # ROS'tan bağımsız saf Python modülleri
+    │   ├── onnx/             # Yapay zeka modelleri
+    │   ├── tools/            # Harita/rota üretimi, kayıt araçları
+    │   ├── test/             # Birim ve regresyon testleri
+    │   ├── urdf/, meshes/    # Araç modeli
+    │   ├── worlds/, models/  # Gazebo dünyaları ve modelleri
+    │   └── maps/, missions/  # PCD haritaları, GeoJSON görevleri
+    ├── kiss-icp/             # Submodule
+    └── pcl_localization_ros2/ # Submodule
+```
+
+> Python dosyaları kaynakta klasörlere ayrılmıştır, ancak kurulumda hepsi `lib/araba/` altına düz olarak yerleşir. Yeni bir düğüm veya modül eklerken `CMakeLists.txt` listesine de ekleyin.
+
 - **`.gitignore`**: Colcon çıktıları (`/build/`, `/install/`, `/log/`), büyük veri/kayıt klasörleri (`/dataset/`, `/rapor/`, `*.mcap`, `*.mp4`), Windows `*:Zone.Identifier` artıkları ve yerel araç ayarlarını dışlar.
 - **`.gitmodules`**: `src/pcl_localization_ros2` ve `src/kiss-icp` git alt modüllerini tanımlar.
 - **`patches/pcl_localization_ros2_jazzy_includes.patch`**: `pcl_localization_ros2` içindeki eski `.h` header include'larını ROS 2 Jazzy uyumlu `.hpp` sürümüne çeviren yama.
-- **`otonom_projem/`**: Eski/yedek Gazebo model ve harita deposu.
-  - `COLCON_IGNORE`: Colcon'un bu klasörü paket olarak taramasını engeller.
-  - `models/`: `src/araba/models/` ile neredeyse aynı 28 adet Gazebo modeli (sadece `teknofest_haritası` yok). Launch dosyaları geriye dönük uyumluluk için bu yolu da `GZ_SIM_RESOURCE_PATH`'e ekler.
-  - `teknofest_haritası/`: `benim_dunyam.sdf` (eski kopyası), harita görselleri (`map.jpeg`, `map1.png`, `map_clean.png`) ve `tunnel.STL`.
+- **`archive/`**: Hiçbir launch/kod tarafından kullanılmayan eski dosyalar (`worlds/benim_dunyam_eski.sdf`, `worlds/benim_dunyam.sdf.save`, `models/traffic_cone.dae.save`).
 
 ---
 
 ### 4.2. ROS 2 Paketi Temel Dosyaları (`src/araba/`)
 
 - **`package.xml`**: `araba` paketinin (`ament_cmake`) meta verileri ve çalışma zamanı bağımlılıkları (`robot_state_publisher`, `joint_state_publisher_gui`, `rviz2`, `ros_gz_sim`, `ros_gz_bridge`, `xacro`).
-- **`CMakeLists.txt`**: `config`, `launch`, `maps`, `meshes`, `missions`, `models`, `urdf`, `worlds` dizinlerini `share/araba/` altına; `scripts/onnx` dizinini `share/araba/models/onnx/` altına; Python düğümlerini ve saf Python algoritma modüllerini `lib/araba/` altına kurar.
+- **`CMakeLists.txt`**: `config`, `launch`, `maps`, `meshes`, `missions`, `models`, `urdf`, `worlds` dizinlerini `share/araba/` altına; `onnx` dizinini `share/araba/models/onnx/` altına; Python düğümlerini ve saf Python algoritma modüllerini `lib/araba/` altına kurar.
 
 ---
 
@@ -294,7 +317,6 @@ ros2 launch araba gazebo.launch.py \
 - **`src/araba/worlds/`**:
   - `benim_dunyam.sdf`: Ana TEKNOFEST simülasyon parkuru. `map.jpeg` (97×120 m) zemini, yürüyen yaya aktörü (`walking_actor`), trafik levhaları, ışıklar, koniler, bariyerler ve tünel içerir. GPS datumu: `40.7899, 29.5089` (ENU).
   - `saha_dunyasi.sdf`: Gerçek yarışma sahasının yol ağından (`map_islenmis.geojson`) üretilen `saha_zemin.png` dokusunu kullanan dünya. Aynı GPS datumunu paylaşır.
-  - `benim_dunyam.sdf.save`: Yedek SDF dosyası.
   - `map.jpeg`, `map1.png`, `map_clean.png`, `saha_zemin.png`, `tunnel.STL`: Dünya zemin dokuları ve tünel 3B modeli.
 - **`src/araba/maps/`**:
   - `benim_dunyam.pcd` (~2.7 MB): `build_pcd_map.py` ile simülasyon parkurundan üretilen 3B nokta bulutu haritası (NDT lokalizasyon için).
@@ -306,40 +328,40 @@ ros2 launch araba gazebo.launch.py \
   - `map_islenmis.geojson`: `prepare_saha_geojson.py` ile köşe birleştirme, tek yön ve tünel etiketlemesi yapılmış saha yol ağı.
   - `saha_deneme_gorev.geojson`: Gerçek saha haritası için deneme görev noktaları.
   - `rota_onizleme.png`, `rota_onizleme_node10.png`, `saha_onizleme.png`: Önizleme araçlarıyla üretilmiş rota görselleri.
-- **`src/araba/models/`**: 29 adet Gazebo modeli — tüm TEKNOFEST trafik levhaları (`dur`, `durak`, `girilmez`, `doner_kavsak`, `park_yeri`, `park_yapilmaz`, `tunel`, `yaya_gecidi`, mecburi/yasak yön levhaları vb.), `traffic_cone`, `red_barrier`, `white_barrier`, `walking_actor`, `trafik_isik`, `teknofest_haritası` ve C++ eklentili **`traffic_light`** (`TrafficLightPlugin.cc`, `CMakeLists.txt`, `build_and_install.sh`, `controller.sh` — harici yeşil/sarı/kırmızı döngü kontrolcüsü).
+- **`src/araba/models/`**: 28 adet Gazebo modeli — tüm TEKNOFEST trafik levhaları (`dur`, `durak`, `girilmez`, `doner_kavsak`, `park_yeri`, `park_yapilmaz`, `tunel`, `yaya_gecidi`, mecburi/yasak yön levhaları vb.), `traffic_cone`, `red_barrier`, `white_barrier`, `walking_actor`, `trafik_isik` ve C++ eklentili **`traffic_light`** (`TrafficLightPlugin.cc`, `CMakeLists.txt`, `build_and_install.sh`, `controller.sh` — harici yeşil/sarı/kırmızı döngü kontrolcüsü).
 
 ---
 
-### 4.6. ROS 2 Düğümleri (`src/araba/scripts/`)
+### 4.6. ROS 2 Düğümleri (`src/araba/nodes/`)
 
 #### Aktif Simülasyon Düğümleri (`gazebo.launch.py` içinde çalışanlar)
 
 | Dosya | Yayın/Abone Özeti ve Görevi |
 |---|---|
-| `camera_perception_node.py` | `/camera/image` → `detection.onnx` (CPU, her 3 karede 1, 29 Türkçe sınıf) → `/perception/detections` (`Float32MultiArray`) ve `/perception/sign_image`. |
-| `lane_test_node.py` | `/camera/image` → `model.onnx` (YOLO-seg, ONNX Runtime) → ROI + alt-bant bağlı bileşen filtresi + kayan pencere + EMA yumuşatma → `/perception/center_pts` ve `/perception/lane_mask`. |
-| `lidar_obstacle_node.py` | `/lidar/scan/points` → vektörize XYZ açma, zemin/tavan yükseklik filtresi (`min_z=-1.35`, `max_z=-0.5`), tampon ofseti, Öklid kümeleme, çift kapı (harita yol maskesi + kamera şerit maskesi) → `/perception/lidar_obstacles` (JSON) ve trafik ışığı direkleri için `/perception/pole_candidates`. |
-| `avoidance_node.py` | `gap_avoid_logic` sarmalayıcısı. `/perception/lidar_obstacles` üzerinde çoğunluk filtresi (8 kareden ≥5'i) uygular, şerit içi konumu harita/kameradan ölçerek `/planning/lateral_offset` (+ = SOL) ve direksiyon düzeltmesi yayınlar. |
-| `final_odom_node.py` | Varsayılan lokalizasyon düğümü (50 Hz). `/gps/fix` (WGS84→ENU pozisyon) + `/imu/data` (`spawn_yaw` ile birleşmiş driftsiz yönelim) + `/odom` (hız) verilerini birleştirip `/localization/odom/final` yayınlar. |
-| `perception_pipeline_node.py` | Merkezi algı orkestratörü (`use_sim_time=False`). Kamera tespitleri + LiDAR engelleri + direk adayları + IMU + odom verilerini `perception_fusion.fuse()` ile sınıflandırır; `TrafficLightLogic`, `TrafficSignLogic`, `ObstacleLogic`, `ParkingLogic` ve `DecisionArbiter` çalıştırır. Opsiyonel 4 panelli Tkinter dashboard içerir (`show_dashboard:=false` varsayılan). |
-| `mission_planning_node.py` | GeoJSON görev + yol grafı planlayıcısı (`RouteGraph`, `route_planner`, `MissionManager`, `WaypointManager`). ENU yaw → pusula çevrimi yapar; kavşak dönüş yayları (`turn_active`), döner kavşak halka takibi, levha bazlı dönüş kısıtı/yeniden planlama ve yön-tabanlı durak cebi S-manevrası (`maneuver_active`) üretir. |
-| `autonomous_control_node.py` | `/perception/center_pts` + `/planning/lateral_offset` dinleyen P kontrolcü + Ackermann dönüşümü. `/cmd_vel_lane` (tek başına çalıştırıldığında `/cmd_vel`) yayınlar. |
-| `vehicle_controller_node.py` | Kontrol katmanı hakemi (arbiter). Öncelik sırası: `OVERRIDE > MANEUVER > TURN > LANE > PLAN (şerit kaybında sürünme) > STOP`. Kaçınma düzeltmesini moddan bağımsız ekler; `/cmd_vel_raw` yayınlar. |
-| `speed_controller_node.py` | 20 Hz hız güvenlik katmanı (`use_sim_time=False`). `/cmd_vel_raw` + ışık/levha/engel durumlarını `DecisionArbiter` ile birleştirir; acil fren, kırmızı ışık/STOP duruşu, eğriliğe (direksiyon açısına) orantılı hız tavanı uygulayarak nihai `/cmd_vel` komutunu Gazebo'ya gönderir. |
-| `keyboard_teleop.py` | `manuel:=true` veya `data_collect.launch.py` ile çalışan `pynput` tabanlı WASD + Space + ESC/Q klavye kontrolcüsü. |
+| `perception/camera_perception_node.py` | `/camera/image` → `detection.onnx` (CPU, her 3 karede 1, 29 Türkçe sınıf) → `/perception/detections` (`Float32MultiArray`) ve `/perception/sign_image`. |
+| `perception/lane_test_node.py` | `/camera/image` → `model.onnx` (YOLO-seg, ONNX Runtime) → ROI + alt-bant bağlı bileşen filtresi + kayan pencere + EMA yumuşatma → `/perception/center_pts` ve `/perception/lane_mask`. |
+| `perception/lidar_obstacle_node.py` | `/lidar/scan/points` → vektörize XYZ açma, zemin/tavan yükseklik filtresi (`min_z=-1.35`, `max_z=-0.5`), tampon ofseti, Öklid kümeleme, çift kapı (harita yol maskesi + kamera şerit maskesi) → `/perception/lidar_obstacles` (JSON) ve trafik ışığı direkleri için `/perception/pole_candidates`. |
+| `planning/avoidance_node.py` | `gap_avoid_logic` sarmalayıcısı. `/perception/lidar_obstacles` üzerinde çoğunluk filtresi (8 kareden ≥5'i) uygular, şerit içi konumu harita/kameradan ölçerek `/planning/lateral_offset` (+ = SOL) ve direksiyon düzeltmesi yayınlar. |
+| `localization/final_odom_node.py` | Varsayılan lokalizasyon düğümü (50 Hz). `/gps/fix` (WGS84→ENU pozisyon) + `/imu/data` (`spawn_yaw` ile birleşmiş driftsiz yönelim) + `/odom` (hız) verilerini birleştirip `/localization/odom/final` yayınlar. |
+| `perception/perception_pipeline_node.py` | Merkezi algı orkestratörü (`use_sim_time=False`). Kamera tespitleri + LiDAR engelleri + direk adayları + IMU + odom verilerini `perception_fusion.fuse()` ile sınıflandırır; `TrafficLightLogic`, `TrafficSignLogic`, `ObstacleLogic`, `ParkingLogic` ve `DecisionArbiter` çalıştırır. Opsiyonel 4 panelli Tkinter dashboard içerir (`show_dashboard:=false` varsayılan). |
+| `planning/mission_planning_node.py` | GeoJSON görev + yol grafı planlayıcısı (`RouteGraph`, `route_planner`, `MissionManager`, `WaypointManager`). ENU yaw → pusula çevrimi yapar; kavşak dönüş yayları (`turn_active`), döner kavşak halka takibi, levha bazlı dönüş kısıtı/yeniden planlama ve yön-tabanlı durak cebi S-manevrası (`maneuver_active`) üretir. |
+| `control/autonomous_control_node.py` | `/perception/center_pts` + `/planning/lateral_offset` dinleyen P kontrolcü + Ackermann dönüşümü. `/cmd_vel_lane` (tek başına çalıştırıldığında `/cmd_vel`) yayınlar. |
+| `control/vehicle_controller_node.py` | Kontrol katmanı hakemi (arbiter). Öncelik sırası: `OVERRIDE > MANEUVER > TURN > LANE > PLAN (şerit kaybında sürünme) > STOP`. Kaçınma düzeltmesini moddan bağımsız ekler; `/cmd_vel_raw` yayınlar. |
+| `control/speed_controller_node.py` | 20 Hz hız güvenlik katmanı (`use_sim_time=False`). `/cmd_vel_raw` + ışık/levha/engel durumlarını `DecisionArbiter` ile birleştirir; acil fren, kırmızı ışık/STOP duruşu, eğriliğe (direksiyon açısına) orantılı hız tavanı uygulayarak nihai `/cmd_vel` komutunu Gazebo'ya gönderir. |
+| `control/keyboard_teleop.py` | `manuel:=true` veya `data_collect.launch.py` ile çalışan `pynput` tabanlı WASD + Space + ESC/Q klavye kontrolcüsü. |
 
 #### Alternatif, Deneme ve Gerçek Araç Düğümleri
 
 | Dosya | Görevi |
 |---|---|
-| `lane_perception_node.py` | `model.onnx` için polinomial eğri uydurmalı alternatif/eski şerit algılama ROS 2 düğümü (yerini `lane_test_node.py` almıştır). |
-| `lane_yolo_node.py` | `ultralytics.YOLO(..., task='segment')` ve `masks.xy` poligonlarıyla çalışan alternatif şerit takip düğümü (`lane_yolo.launch.py`). |
-| `perception_fusion_node.py` | Gerçek araç (`/deos/...` topic ağacı, `hardware_motion_enable`, `autonomy_enable`, `deos_logging`) için yazılmış üretim sürümü algı füzyon düğümü. Simülasyonda yerine `perception_pipeline_node.py` kullanılır. |
-| `dataset_recorder.py` | `data_collect.launch.py` açıkken ayrı terminalde çalıştırılır; araç her ~0.5 m ilerlediğinde `/camera/image` üzerinden ham PNG kareler kaydeder (`REC_OUT`, `REC_MIN_DIST`, `REC_TOPIC` ortam değişkenleriyle ayarlanabilir). |
+| `perception/lane_perception_node.py` | `model.onnx` için polinomial eğri uydurmalı alternatif/eski şerit algılama ROS 2 düğümü (yerini `lane_test_node.py` almıştır). |
+| `perception/lane_yolo_node.py` | `ultralytics.YOLO(..., task='segment')` ve `masks.xy` poligonlarıyla çalışan alternatif şerit takip düğümü (`lane_yolo.launch.py`). |
+| `perception/perception_fusion_node.py` | Gerçek araç (`/deos/...` topic ağacı, `hardware_motion_enable`, `autonomy_enable`, `deos_logging`) için yazılmış üretim sürümü algı füzyon düğümü. Simülasyonda yerine `perception_pipeline_node.py` kullanılır. |
+| `tools/dataset_recorder.py` | `data_collect.launch.py` açıkken ayrı terminalde çalıştırılır; araç her ~0.5 m ilerlediğinde `/camera/image` üzerinden ham PNG kareler kaydeder (`REC_OUT`, `REC_MIN_DIST`, `REC_TOPIC` ortam değişkenleriyle ayarlanabilir). |
 
 ---
 
-### 4.7. Saf Python Algoritma Modülleri ve Köprüler (`src/araba/scripts/`)
+### 4.7. Saf Python Algoritma Modülleri ve Köprüler (`src/araba/algorithms/`)
 
 Bu modüller ROS bağımsızdır (`rclpy` kullanmaz) ve hem simülasyonda hem birim testlerinde doğrudan import edilir:
 
@@ -365,11 +387,11 @@ Bu modüller ROS bağımsızdır (`rclpy` kullanmaz) ve hem simülasyonda hem bi
   - `parking_logic.py`: 4 fazlı (yaklaşma → hizalanma → manevra → park edildi) dik/paralel park durum makinesi.
   - `lane_violation.py`: 10 saniyelik dilimlerde şerit ihlali sayacı (`LaneViolationTracker`).
   - `decision_arbiter.py`: Tüm modüllerin aday kararlarını öncelik sırasına göre tek bir `FinalDecision` çıktısında birleştirir.
-- **`README_ALGORITHMS.md`**: Algoritma modüllerinin mimari özet dokümanı.
+- **`algorithms/README.md`**: Algoritma modüllerinin mimari özet dokümanı.
 
 ---
 
-### 4.8. Yapay Zeka Modelleri (`src/araba/scripts/onnx/`)
+### 4.8. Yapay Zeka Modelleri (`src/araba/onnx/`)
 
 | Dosya | Boyut | Kullanım Yeri |
 |---|---|---|
@@ -383,7 +405,7 @@ Bu modüller ROS bağımsızdır (`rclpy` kullanmaz) ve hem simülasyonda hem bi
 
 ---
 
-### 4.9. Yardımcı Araçlar (`src/araba/scripts/tools/`)
+### 4.9. Yardımcı Araçlar (`src/araba/tools/`)
 
 | Araç | Görevi ve Kullanımı |
 |---|---|
@@ -393,11 +415,11 @@ Bu modüller ROS bağımsızdır (`rclpy` kullanmaz) ve hem simülasyonda hem bi
 | `generate_saha_ground.py` | `map_islenmis.geojson` yol ağından `worlds/saha_zemin.png` Gazebo zemin dokusunu çizer ve `saha_dunyasi.sdf` için kutu boyut/poz değerlerini basar. |
 | `render_route_preview.py` | `map.jpeg` üzerine yol grafını, tek/çift yön oklarını, tüneli ve `route_planner` rotasını çizip `missions/rota_onizleme.png` üretir. |
 | `render_saha_preview.py` | Gerçek saha yol ağını uydu görüntüsü üzerine çizer (`missions/saha_onizleme.png`) ve `missions/saha_deneme_gorev.geojson` üretir. |
-| `sim_report_recorder.py` | Simülasyon koşusu sırasında Gazebo ground-truth + ROS topic'lerini dinleyip verilen klasöre `lokalizasyon.csv`, `kontrol.csv`, `planlama.csv`, `kararlar.jsonl` ve `olaylar.log` kaydeder (`python3 src/araba/scripts/tools/sim_report_recorder.py rapor/kosu1`). |
+| `sim_report_recorder.py` | Simülasyon koşusu sırasında Gazebo ground-truth + ROS topic'lerini dinleyip verilen klasöre `lokalizasyon.csv`, `kontrol.csv`, `planlama.csv`, `kararlar.jsonl` ve `olaylar.log` kaydeder (`python3 src/araba/tools/sim_report_recorder.py rapor/kosu1`). |
 
 ---
 
-### 4.10. Birim ve Regresyon Testleri (`src/araba/scripts/tools/tests/`)
+### 4.10. Birim ve Regresyon Testleri (`src/araba/test/`)
 
 Algoritma ve düğüm mantığını simülasyon açmadan doğrulamak için 13 adet test scripti bulunur:
 
@@ -419,7 +441,7 @@ Algoritma ve düğüm mantığını simülasyon açmadan doğrulamak için 13 ad
 
 Testleri çalıştırmak için (pytest kuruluysa `pytest` veya doğrudan `python3` ile):
 ```bash
-for t in src/araba/scripts/tools/tests/test_*.py; do python3 "$t"; done
+for t in src/araba/test/test_*.py; do python3 "$t"; done
 ```
 
 ---

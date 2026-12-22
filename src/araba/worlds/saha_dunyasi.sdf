@@ -3,7 +3,7 @@
   saha_dunyasi.sdf — GERÇEK yarışma sahası dünyası.
 
   Zemin dokusu (saha_zemin.png) missions/map_islenmis.geojson'daki yol ağından
-  scripts/tools/generate_saha_ground.py ile üretilir; saha_kutu'nun pose/size
+  tools/generate_saha_ground.py ile üretilir; saha_kutu'nun pose/size
   değerleri o script'in çıktısıyla SENKRON tutulmalıdır. Datum benim_dunyam.sdf
   ile aynıdır (launch DATUM_* ve final_odom ile senkron); böylece mission
   planning'in kullandığı saha GeoJSON koordinatları bu dünyada birebir yerine

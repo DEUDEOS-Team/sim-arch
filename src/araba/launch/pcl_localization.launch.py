@@ -8,7 +8,7 @@ from ament_index_python.packages import get_package_share_directory
 def generate_launch_description():
     # Kendi araba paketimizin içindeki maps klasörünün yolunu dinamik olarak buluyoruz
     pkg_share = get_package_share_directory('araba')
-    # Varsayılan: sim parkurunun ground-truth PCD'si (scripts/tools/build_pcd_map.py üretir).
+    # Varsayılan: sim parkurunun ground-truth PCD'si (tools/build_pcd_map.py üretir).
     # Gerçek saha için: map_file:=<...>/maps/saha_haritasi.pcd
     default_map = os.path.join(pkg_share, 'maps', 'benim_dunyam.pcd')
 
