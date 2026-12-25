@@ -1,0 +1,5 @@
+# NVIDIA GPU WSL2 (x86_64) kurulumunda onnxruntime yerine
+# onnxruntime-gpu[cuda,cudnn]>=1.20 ve tensorrt-cu12 kurulur (cv_bridge için numpy<2 şarttır).
+# ROS 2 ve sistem paketleri (rclpy, cv_bridge, opencv, scipy) apt ile gelir.
+onnxruntime>=1.20.0
+numpy>=1.24.0,<2

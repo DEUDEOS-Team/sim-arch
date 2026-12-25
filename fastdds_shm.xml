@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+        <!-- Large shared-memory transport for 1280x720 RGB8 images (~2.76 MB)
+             and 16-layer PointCloud2 (~1.08 MB) without default 512 KB SHM segment drops -->
+        <transport_descriptor>
+            <transport_id>shm_transport</transport_id>
+            <type>SHM</type>
+            <segment_size>33554432</segment_size>
+            <maxMessageSize>4194304</maxMessageSize>
+            <port_queue_capacity>512</port_queue_capacity>
+            <healthy_check_timeout_ms>1000</healthy_check_timeout_ms>
+        </transport_descriptor>
+
+        <!-- UDPv4 fallback (buffer sizes match Linux net.core.rmem_max / wmem_max = 4194304) -->
+        <transport_descriptor>
+            <transport_id>udp_transport</transport_id>
+            <type>UDPv4</type>
+            <sendBufferSize>4194304</sendBufferSize>
+            <receiveBufferSize>4194304</receiveBufferSize>
+            <maxMessageSize>65500</maxMessageSize>
+        </transport_descriptor>
+    </transport_descriptors>
+
+    <participant profile_name="sim_deosv2_shm_participant" is_default_profile="true">
+        <rtps>
+            <useBuiltinTransports>false</useBuiltinTransports>
+            <userTransports>
+                <transport_id>shm_transport</transport_id>
+                <transport_id>udp_transport</transport_id>
+            </userTransports>
+        </rtps>
+    </participant>
+</profiles>

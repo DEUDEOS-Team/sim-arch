@@ -1,0 +1,8 @@
+{
+  "extraPaths": [
+    ".",
+    "./ros2_ws/src/araba/scripts",
+    "./ros2_ws/install/araba/lib/araba",
+    "/opt/ros/jazzy/lib/python3.12/site-packages"
+  ]
+}

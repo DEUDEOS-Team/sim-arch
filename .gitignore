@@ -1,0 +1,46 @@
+# ROS 2 / colcon derleme çıktıları
+/build/
+/install/
+/log/
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+**/build/
+
+# Gazebo / CMake derleme çıktıları
+plugins/*.so
+models/.build_orig_tl/
+models/traffic_light/build/
+
+# Python / Test
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Veri seti / kayıt / paketleme / gereksiz büyük dosyalar
+/dataset/
+/rapor/
+/kayit_loglari_*/
+rosbag2_*/
+dist/
+*.mcap
+*.npy
+*.mp4
+*.zip
+*.tar.gz
+*.bag
+*.db3
+*.log
+*.save
+ros2_ws/src/araba/scripts/onnx/smallmodel/
+
+# Editör / Araç / OS artıkları
+.agents/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+*:Zone.Identifier

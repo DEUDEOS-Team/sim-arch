@@ -1,0 +1,66 @@
+ekf_filter_node:
+  ros__parameters:
+    use_sim_time: true  # Simülasyon için true, arabada false
+    frequency: 30.0
+    sensor_timeout: 0.2
+    two_d_mode: true
+
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_link
+    # Gazebo /tf köprüsü odom -> base_footprint (ve URDF base_link) yayınlar;
+    # EKF dünya çerçevesini map yapıp map -> odom TF'ini yayınlar.
+    world_frame: map
+    publish_tf: true
+
+    # 1. KAYNAK: GPS'ten Çevrilmiş Odometri (mutlak map çerçevesi)
+    odom0: /odometry/gps
+    odom0_config: [true,  true,  false,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false]
+    odom0_differential: false
+
+    # 2. KAYNAK: KISS-ICP Odometrisi (pose-only çıktıyı artımlı/differential kullan;
+    # odom çerçevesinde (0,0,0) başlar, map'teki initial_state ile çakışmaz)
+    odom1: /kiss/odometry
+    odom1_config: [true,  true,  false,
+                   false, false, true,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false]
+    odom1_differential: true
+
+    # 3. KAYNAK: Ackermann Odometri Hızı (twist)
+    odom2: /odom
+    odom2_config: [false, false, false,
+                   false, false, false,
+                   true,  true,  false,
+                   false, false, true,
+                   false, false, false]
+    odom2_differential: false
+
+    # 4. KAYNAK: IMU (Gazebo IMU spawn'da yaw=0 başladığı için differential: true)
+    imu0: /imu/data
+    imu0_config: [false, false, false,
+                  false, false, true,
+                  false, false, false,
+                  false, false, true,
+                  false, false, false]
+    imu0_differential: true
+    imu0_relative: false
+
+navsat_transform:
+  ros__parameters:
+    use_sim_time: true  # Simülasyon için true, arabada false
+    frequency: 30.0
+    delay: 3.0
+    # Gazebo <spherical_coordinates><heading_deg>0</heading_deg> (gerçek Doğu=0; İzmir sapması yok)
+    magnetic_declination_radians: 0.0
+    yaw_offset: 0.0
+    zero_altitude: true
+    broadcast_cartesian_transform: false
+    publish_filtered_gps: true
+    wait_for_datum: true
+    datum: [40.7899, 29.5089, 0.0]
